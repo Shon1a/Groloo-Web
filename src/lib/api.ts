@@ -111,7 +111,7 @@ export async function api<T = unknown>(path: string, init?: RequestInit): Promis
 }
 
 /** The request index.html started for `path` before any script had loaded (TV build, see
- *  `earlyHome` in vite.config.ts), read exactly as api() reads its own — or null when there is none,
+ *  `earlyRows` in vite.config.ts), read exactly as api() reads its own — or null when there is none,
  *  or it was made for a different URL or session than the app would use now. Taken once: a refetch
  *  is a fresh request. */
 export function adoptEarly<T>(path: string): Promise<T> | null {

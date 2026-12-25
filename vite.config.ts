@@ -26,9 +26,9 @@ const INTRO = introMarkup()
 const ONCE_A_VISIT = "(function(){var s=document.getElementById('boot-splash');try{if(sessionStorage.getItem('groloo.intro')||!/^(#\\/?)?$/.test(location.hash)||matchMedia('(prefers-reduced-motion: reduce)').matches){s.remove();return}sessionStorage.setItem('groloo.intro','1')}catch(e){}})();"
 const BACKSTOP = "setTimeout(function(){var s=document.getElementById('boot-splash');if(s){s.className='out';setTimeout(function(){s.remove()},600)}},14000)"
 
-/* ---- THE HOME PAYLOAD IS ASKED FOR BY THE PAGE, NOT BY THE APP (TV) ----------------------------
+/* ---- THE HOME ROWS ARE ASKED FOR BY THE PAGE, NOT BY THE APP (TV) -------------------------------
  *
- * The whole home screen hangs off /api/home, and the app used to ask for it from Home's first
+ * The whole home screen hangs off /api/rows (lib/pageRows.ts), and the app used to ask for it from Home's first
  * render — after the bundle had downloaded, been compiled and run, and React had committed once.
  * Measured on the TV build at 50x CPU and Slow 4G: every script was in by 3.2s and the request
  * went out at 25.6s. On a television that is the same queue at a smaller scale.
@@ -39,12 +39,15 @@ const BACKSTOP = "setTimeout(function(){var s=document.getElementById('boot-spla
  * what it was about to ask for itself, so if this copy of the API-base rule ever drifts from
  * resolveApiBase, the cost is one wasted request — never the wrong payload. Through the service
  * worker like any page fetch, so its NetworkFirst fallback for a sleeping backend still applies. */
-function earlyHome(apiBase: string, packaged: boolean): string {
+function earlyRows(apiBase: string, packaged: boolean): string {
   return "(function(){try{"
     + `var b=${JSON.stringify(apiBase)};`
     + "if(!b){var m=document.querySelector('meta[name=\"api-base\"]');b=m&&m.content.trim()?m.content.trim():(/^(localhost|127\\.0\\.0\\.1|\\[::1\\])$/.test(location.hostname)?'':'https://groloo-server.onrender.com')}"
     + "b=b.replace(/\\/$/,'');"
-    + "var l=localStorage.getItem('sf-lang')||'en',k=localStorage.getItem('groloo_session')||'',u=b+'/api/home?lang='+encodeURIComponent(l)+'&logos=1';"
+    + "var l=localStorage.getItem('sf-lang')||'en',k=localStorage.getItem('groloo_session')||'',a=k&&JSON.parse(localStorage.getItem('groloo_user')||'null'),e=a&&a.email||'';"
+    // The viewer's history as pageRows' continueRefs sends it.
+    + "var h=JSON.parse(localStorage.getItem('sf:history:'+(e||'guest'))||'[]').slice(0,40).map(function(x){var i=String(x.id),r=/^(\\d+|tt\\d+)$/.test(i)?i:x.imdb&&/^tt\\d+$/.test(x.imdb)?x.imdb:'';return r?(x.type==='tv'||x.type==='series'?'tv':'movie')+'/'+r:''}).filter(Boolean);"
+    + "var q=new URLSearchParams({page:'home',lang:l,logos:'1'});if(e&&h.length)q.set('history',h.slice(0,12).join(','));if(h.length)q.set('exclude',h.join(','));var u=b+'/api/rows?'+q;"
     + `var r=fetch(u,{headers:k?{Authorization:'Bearer '+k}:{},credentials:'${packaged ? 'omit' : 'include'}'});`
     + "r.catch(function(){});window.__grolooHome={url:u,auth:k,res:r}"
     + "}catch(e){}})();"
@@ -92,7 +95,7 @@ function bootSplash(mode: string, apiBase: string, packaged: boolean): Plugin {
       /* At the TOP of the head: an inline script after a stylesheet <link> waits for that sheet to
        * download before it runs. (A <meta name="api-base"> placed after it is not seen; the app then
        * simply makes its own request.) */
-      if (mode === 'tv') tags.push({ tag: 'script', injectTo: 'head-prepend', children: earlyHome(apiBase, packaged) })
+      if (mode === 'tv') tags.push({ tag: 'script', injectTo: 'head-prepend', children: earlyRows(apiBase, packaged) })
       return tags
     },
   }
@@ -386,7 +389,7 @@ export default defineConfig(({ mode }) => ({
             // the last good copy. That 3s is the whole trick: a sleeping free-tier backend takes
             // 30-60s to wake, so without this the home page is blank for a minute. Live server →
             // fresh data, same as today. Sleeping server → instant page from cache.
-            urlPattern: ({ url }) => url.hostname.endsWith('.onrender.com') && /^\/api\/(home|hero)\b/.test(url.pathname),
+            urlPattern: ({ url }) => url.hostname.endsWith('.onrender.com') && /^\/api\/(home|hero|rows)\b/.test(url.pathname),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'groloo-api-curated',

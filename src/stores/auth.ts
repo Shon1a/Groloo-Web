@@ -82,8 +82,13 @@ function rememberedUser(): User | null {
   } catch { return null; }
 }
 
+const IS_TV = import.meta.env.MODE === 'tv';
+
 export const useAuth = create<AuthState>((set, get) => ({
-  user: null,
+  /* A television starts as the account it was last confirmed as, not as a guest until /me answers:
+   * the home page takes its rows once, and in that gap it took a guest's — no Continue Watching,
+   * no Because You Watched — and asked for them twice. /me still has the last word. */
+  user: IS_TV && getToken() ? rememberedUser() : null,
   ready: false,
   config: null,
   authOpen: false,
@@ -95,7 +100,8 @@ export const useAuth = create<AuthState>((set, get) => ({
     window.clearTimeout(refreshRetry);
     try {
       const { user } = await api<{ user: User | null }>('/api/auth/me');
-      set({ user: user || null });
+      // The same account again keeps its object: a new one would re-run every sign-in pull.
+      if (JSON.stringify(user || null) !== JSON.stringify(get().user)) set({ user: user || null });
       rememberUser(user || null);
     } catch (e) {
       /* No answer about the session: the API was unreachable, or it answered 503 because it

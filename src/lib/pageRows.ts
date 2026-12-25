@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { api } from './api';
+import { adoptEarly, api } from './api';
 import { useLang, useT } from '../i18n/i18n';
 import { useHistory, type WatchEntry } from '../stores/history';
 import { useAuth } from '../stores/auth';
@@ -63,7 +63,10 @@ export function usePageRows(kind: PageKind, enabled = true) {
       if (IS_TV) q.set('logos', '1');
       if (who && refs.length) q.set('history', refs.slice(0, 12).join(','));
       if (kind === 'home' && refs.length) q.set('exclude', refs.join(','));
-      const v = await api<RowsPayload>(`/api/rows?${q}`);
+      /* The first ask on a TV takes over the request the page already made (vite.config.ts `earlyRows`,
+       * which builds this same URL: change them together). */
+      const path = `/api/rows?${q}`;
+      const v = await (adoptEarly<RowsPayload>(path) ?? api<RowsPayload>(path));
       keep(kind, lang, who, v);
       return v;
     },
