@@ -67,6 +67,10 @@ import '../styles/prime.css';
  * anything moves. */
 
 /* `resume`: Continue Watching's watched fraction per item (0-1), drawn as a bar on the tile. */
+/* '—' is the server's word for a year it does not know (once for a genre too, and still so in older watch
+   histories): the word is left out. */
+const known = (v: string | number | undefined) => (v && v !== '—' ? String(v) : '');
+
 type PvRow = { key: string; title: string; items: MediaItem[]; feat?: boolean; resume?: number[]; all: MediaItem[] };
 
 /* `items` is what is on the page, `all` what is known of the row: it starts ROW_CAP long and goes on as it
@@ -96,6 +100,9 @@ const KEEP_BEHIND = 10;
 const KEEP_AHEAD = 20;
 /* What is drawn while the remote moves: rows this near the focus, this many tiles a frame. */
 const NEAR_ROWS = 2;
+/* Big pictures downloaded ahead (~70KB each): this many titles on along the focused row, and those the
+   other rows open on. */
+const BIG_AHEAD = 8;
 const MOVING_DRAWS = 2;
 /* THE PAGE IS MOUNTED A FEW ROWS AT A TIME, not all in one commit (see the build effect below). The full
    row list is known at once; only how many rows are in the DOM grows. BUILD_FIRST is the first screen's
@@ -157,7 +164,7 @@ const ART_GONE_MS = 115;
 /* Its box (TV px), and how many of its pictures are kept decoded (~3.7MB each): the ones the two boxes
    are about to take, and the last. */
 const ART = { w: 1300, h: 731 };
-const ART_PICS_KEPT = 3;
+const ART_PICS_KEPT = 5;   // the title's, and those one press away (rest)
 /* Out of the featured row the picture is back this soon (~110ms with ART_PRIME_MS), cut in rather than
    faded. */
 const ART_REST_FROM_FEAT = 80;
@@ -359,8 +366,8 @@ const notLeaving = () => ({
 const pixels = async (url: string, w?: number, h?: number): Promise<ImageBitmap | null> => {
   const size: ImageBitmapOptions = w && h ? { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' } : {};
   try {
-    const res = await fetch(url);
-    if (res.ok) return await createImageBitmap(await res.blob(), size);
+    const blob = await picBytes(url);
+    if (blob) return await createImageBitmap(blob, size);
   } catch { /* a host that will not let it be read: through a picture element instead */ }
   return new Promise((done) => {
     const im = new Image();
@@ -842,8 +849,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     q('.pv-callout').textContent = callout;
     q('.pv-callout').style.display = callout ? '' : 'none';
     q('.pv-tags').style.display = badge || callout ? '' : 'none';
-    q('.pv-genre').textContent = m.genre ?? '';
-    q('.pv-year').textContent = m.year ? String(m.year) : '';
+    q('.pv-genre').textContent = known(m.genre);
+    q('.pv-year').textContent = known(m.year);
     writeLate(el, m, d, false);
     q('.pv-synopsis').textContent = m.overview ?? '';
   }, [metaOf]);
@@ -971,7 +978,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     const badge = badgeOf(m, d);
     q('.pv-badge').textContent = badge;
     q('.pv-badge').style.display = badge ? '' : 'none';
-    q('.pv-genre').textContent = m.genre ?? '';
+    q('.pv-genre').textContent = known(m.genre);
     writeLate(words, m, d, false);
     /* The picture is drawn at once if its pixels are here; otherwise once they are, and one that comes
        after the face has, fades in. */
@@ -1335,6 +1342,12 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
         const m = rows[r]?.items[c];
         if (m?.titleLogo) keep(logosKept.current, imgW(m.titleLogo, LOGO_W), LOGOS_KEPT);
       }
+      /* And the pictures behind them, decoded once this title's own is: the next press shows its picture
+         as soon as it has settled. */
+      if (!feat) void artPic(bgSrc(item)).got.then(() => {
+        if (shown.current.item !== item) return;
+        for (const [r, c] of near) { const m = rows[r]?.items[c]; if (m && r !== featAt) artPic(bgSrc(m)); }
+      });
       /* Their trailers' addresses too: up to a second of the next one's wait. */
       if (trailersOn) prefetchTrailers(near.map(([r, c]) => rows[r]?.items[c]?.imdb));
       /* On the featured row both panels are hidden: each takes a title one press away, above and below —
@@ -1367,7 +1380,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       for (const c of [col + 2, col - 2]) if (row.items[c]) facePic(bgSrc(row.items[c]));
       timers.current.rest = window.setTimeout(rest, REST_NEXT_MS);
     }, SETTLE_MS);
-  }, [rows, featAt, p, trackAt, infoTo, writeInfo, faceTo, writeFace, facePic, artTo, holdArt, warm, warmFeatured, trailersOn, prefetchTrailers]);
+  }, [rows, featAt, p, trackAt, infoTo, writeInfo, faceTo, writeFace, facePic, artPic, artTo, holdArt, warm, warmFeatured, trailersOn, prefetchTrailers]);
 
   useLayoutEffect(() => { apply(); }, [apply]);
   useEffect(() => {
@@ -1486,21 +1499,43 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
         if (far) delete cv.dataset.on;
       });
     });
+    /* What to download, soonest wanted first: the tiles as they are drawn, and beside them the big pictures
+       — the focused title's, those one press away, then further on. (Those were not asked for until the
+       remote had rested on a title: 0.4s more of an empty panel, 1.8s at worst, measured live.) */
+    let asked = '';
+    const want = () => {
+      const s = st.current;
+      const at = where();
+      if (asked === at) return;
+      asked = at;
+      const col = s.cols[s.row] ?? 0;
+      const big = (r: number, c: number) => { const m = rows[r]?.items[c]; return m ? [bgSrc(m)] : []; };
+      const opens = (r: number) => big(r, s.cols[r] ?? 0);
+      wantPics(plan().flatMap((g) => g.tiles.map((tl) => tl.cv.dataset.src!)), [
+        ...opens(s.row), ...big(s.row, col + 1), ...opens(s.row + 1), ...big(s.row, col - 1), ...opens(s.row - 1),
+        ...Array.from({ length: BIG_AHEAD - 1 }, (_, i) => big(s.row, col + 2 + i)).flat(),
+        ...rows.flatMap((_, r) => (r === s.row ? [] : [...opens(r), ...big(r, (s.cols[r] ?? 0) + 1)])),
+      ]);
+    };
     /* Where the remote is, to see that it has moved on while a picture was being decoded. */
     const where = () => `${st.current.row}:${st.current.cols[st.current.row] ?? 0}`;
+    /* A press ends the wait for a picture still on its way: what is nearest is looked at again, and the row
+       just left does not hold up the one reached. */
+    let press = () => {};
     const pump = async () => {
       if (running) return;
       running = true;
-      let asked = '';
       while (!dead) {
         const at = where();
         const groups = plan();
-        if (asked !== at) { asked = at; wantPics(groups.flatMap((g) => g.tiles.map((tl) => tl.cv.dataset.src!))); }
+        want();
         const group = groups[0];
         if (!group) break;
+        const moved = new Promise<'moved'>((r) => { press = () => r('moved'); });
         await Promise.all(group.tiles.filter((tl) => ready.get(tl.cv)?.url !== tl.cv.dataset.src).map(async ({ cv, w: tw, h: th }) => {
           const url = cv.dataset.src!;
-          const blob = await picBytes(url);
+          const blob = await Promise.race([picBytes(url), moved]);
+          if (blob === 'moved') return;
           /* Moved on while it was on its way: not decoded for a place nobody is at. */
           if (dead || (where() !== at && !plan()[0]?.tiles.some((tl) => tl.cv === cv))) return;
           const bmp = blob ? await createImageBitmap(blob, { resizeWidth: tw, resizeHeight: th, resizeQuality: 'high' }).catch(() => null) : await pixels(url, tw, th);
@@ -1531,6 +1566,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       if ((tilesOf[r]?.length ?? 0) > KEEP_AHEAD) tilesOf[r].forEach((cv, c) => {
         if (kept(r, c)) [cv, twins.get(cv)].forEach((el) => el?.parentElement?.classList.remove('is-far'));
       });
+      want();
+      press();
       void pump();
     };
     cancel = whenQuiet(function again() { letGo(); void pump(); }, SETTLE_MS, true);
