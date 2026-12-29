@@ -1,0 +1,43 @@
+<!DOCTYPE html><meta charset="utf-8"><meta name="robots" content="noindex"><title>Groloo trailer test</title>
+<style>body{background:#000;color:#fff;font:22px/1.4 sans-serif;margin:40px}video{position:fixed;right:40px;top:40px;width:640px;height:360px;background:#222}#o{margin-right:720px;white-space:pre-wrap}h1{font-size:36px}</style>
+<h1>Groloo trailer test</h1><div id="o"></div><script>
+var TESTS=[],SEG='',API='https://groloo-server.onrender.com/api/imdb-trailer/';
+var IDS=['tt0993846','tt1517268','tt3501632','tt7286456','tt1375666','tt0816692','tt1160419','tt4154796','tt0133093','tt2582802'];
+function get(u,cb){var x=new XMLHttpRequest();x.open('GET',u);x.timeout=20000;x.onload=function(){cb(x.status===200?x.responseText:null);};x.onerror=x.ontimeout=function(){cb(null);};x.send();}
+function load(cb){var got=[],left=IDS.length;IDS.forEach(function(id,i){get(API+id,function(t){try{var d=JSON.parse(t).urls;if(d['720p']&&d['480p']&&d.SD&&d.AUTO)got[i]=d;}catch(e){}
+ if(--left===0){var T=got.filter(Boolean);if(T.length<7){say('Could not load the trailers. Reload the page to try again.');return;}
+ TESTS=[['480p, load paused, jump to 7s, play at 1.8s (now)',T[0]['480p'],'hold'],['480p, play at once, jump to 7s',T[1]['480p'],'seek'],['480p, opened at 7s',T[2]['480p']+'#t=7','plain'],['480p from the beginning',T[3]['480p'],'plain'],['SD, play at once, jump to 7s',T[4].SD,'seek'],['720p, play at once, jump to 7s',T[5]['720p'],'seek'],['HLS from the beginning',T[6].AUTO,'hls']];
+ var m=T[0].AUTO;get(m,function(a){var L=(a||'').split('\n'),v='';for(var k=0;k<L.length-1;k++)if(L[k].indexOf('1280x720')>0&&!v)v=new URL(L[k+1].trim(),m).href;if(!v)return cb();get(v,function(b){var s=(b||'').split('\n').filter(function(z){return z.trim()&&z[0]!=='#';});if(s[1])SEG=new URL(s[1].trim(),v).href;cb();});});}});});}
+var o=document.getElementById('o'),R={ua:navigator.userAgent,conn:navigator.connection?navigator.connection.downlink:null,screen:innerWidth+'x'+innerHeight,tests:[]};
+function say(s){o.textContent+=s+'\n';}
+function now(){return performance.now();}
+function run(i){
+  if(i>=TESTS.length)return finish();
+  var t=TESTS[i],v=document.createElement('video'),t0=now(),e={name:t[0]},base=null,over=false,playAt=0;
+  if(t[2]==='hls'&&!v.canPlayType('application/vnd.apple.mpegurl')){R.tests.push({name:t[0],skip:'not supported'});say('- '+t[0]+': not supported');return run(i+1);}
+  v.muted=true;v.defaultMuted=true;v.setAttribute('muted','');v.playsInline=true;v.setAttribute('playsinline','');v.preload='auto';v.autoplay=t[2]!=='hold';
+  function mark(k){if(e[k]===undefined)e[k]=Math.round(now()-t0);}
+  function go(){mark('playCalled');var p=v.play();if(p&&p.catch)p.catch(function(x){e.err=String(x.name);});}
+  v.onloadedmetadata=function(){mark('metadata');if(t[2]==='hold'||t[2]==='seek')v.currentTime=7;if(t[2]==='hold')setTimeout(go,Math.max(0,1800-(now()-t0)));else go();};
+  v.onseeked=function(){mark('seeked');};v.oncanplay=function(){mark('canplay');};v.onplaying=function(){mark('playing');};v.onwaiting=function(){e.waits=(e.waits||0)+1;};
+  v.onerror=function(){e.err='media '+(v.error&&v.error.code);done();};
+  var id=setInterval(function(){
+    if(!v.seeking&&!v.paused&&v.readyState>=2){if(base===null)base=v.currentTime;else if(v.currentTime<base)base=v.currentTime;else if(v.currentTime-base>0.08){mark('moving');e.at=+v.currentTime.toFixed(1);e.w=v.videoWidth;done();}}
+    if(now()-t0>15000){e.late=true;e.ready=v.readyState;done();}
+  },30);
+  function done(){if(over)return;over=true;clearInterval(id);R.tests.push(e);say((i+1)+'. '+t[0]+': '+(e.moving?(e.moving/1000).toFixed(1)+' s':(e.err||'more than 15 s')));
+    v.onerror=null;setTimeout(function(){v.pause();v.removeAttribute('src');v.load();v.remove();setTimeout(function(){run(i+1);},700);},400);}
+  document.body.appendChild(v);v.src=t[1];
+}
+function speed(cb){
+  if(!SEG){say('Download speed: not measured');return cb();}
+  var t0=now(),x=new XMLHttpRequest(),n=0,first=0,over=false;x.open('GET',SEG);x.responseType='arraybuffer';
+  function end(){if(over)return;over=true;R.firstByteMs=Math.round(first);R.Mbps=n?+(n*8/1000/Math.max(1,now()-t0-first)).toFixed(1):null;R.KB=Math.round(n/1000);say('Download speed: '+R.Mbps+' Mbps\n');x.abort();cb();}
+  x.onprogress=function(e){if(!first)first=now()-t0;n=e.loaded;};x.onload=end;x.onerror=end;setTimeout(end,7000);x.send();
+}
+function finish(){var s=function(n){return n===undefined?'-':(n/1000).toFixed(1);};
+  o.textContent='DONE - please take a photo of this screen\n\nSpeed: '+R.Mbps+' Mbps   first byte '+R.firstByteMs+' ms\n\n(seconds: info / jumped / ready / MOVING)\n';
+  R.tests.forEach(function(e,i){say((i+1)+'. '+e.name+'\n      '+(e.skip||(s(e.metadata)+' / '+s(e.seeked)+' / '+s(e.canplay)+' / '+s(e.moving)+'   '+(e.w||'')+(e.err?' '+e.err:'')+(e.late?' over 15 s':''))));});
+  say('\n'+R.ua);}
+say('Please wait about 1-2 minutes. Do not press anything.\n');load(function(){speed(function(){run(0);});});
+</script>
