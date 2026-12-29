@@ -1,23 +1,25 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from 'react';
-import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
 import { aheadPics } from '../lib/aheadPics';
 import { gridUrl, type GridDesc } from '../lib/grid';
 import { imgW } from '../lib/img';
-import { barItemHere, openRail, setPageEntry } from '../lib/tvBar';
-import { useGenres, useWarmDetail } from '../lib/queries';
+import { openRail, setPageEntry } from '../lib/tvBar';
+import { apiIdOf, useGenres, useMetaOf, usePrefetchMeta, useWarmDetail } from '../lib/queries';
 import { retainImage } from '../lib/useImageReady';
 import { useT, useGenre, useLang } from '../i18n/i18n';
 import { useModal, openItem } from '../stores/modal';
 import { useAddonSearch } from './AddonSearchRows';
-import { ageOf } from '../routes/PrimeTest';
+import { ageOf, badgeOf, factsIn, holdFacts, known, matchOf, runOf } from '../lib/pvFacts';
+import { IN_AT, IN_EASE, IN_MS, IN_PX_H, IN_PX_V, IN_SEEN_MS, IN_SLIDE_MS, OUT_LEAD, OUT_MS, WRITE_AT } from '../lib/pvMotion';
 import type { MediaItem } from '../lib/types';
 
 /* THE TV SEARCH PAGE — an on-screen keyboard at the left with the genres under it (Netflix's), and the
  * results at the right as Prime Video's TV app draws them (its search on an Android TV emulator, Nov 11):
  * the query's suggestions as a row of chips on top, then three 16:9 tiles across. With the remote on a
- * tile, the chips give way to the title's name and facts, its picture comes up top-right, and the grid
+ * tile, the chips give way to the title's block — the Prime page's own panel (wordmark, facts, pill, three
+ * lines of plot: tv.css `.pv-head`'s parts) — its picture comes up top-right, and the grid
  * drops so the row the remote is on sits on one line under them — rows above it gone.
  *
  * Nothing typed (or a genre chosen), the chips' place is the heading of what the grid shows.
@@ -35,8 +37,9 @@ import type { MediaItem } from '../lib/types';
  *
  * THE PAGE OWNS ALL FOUR ARROWS. Keys, lines, chips and tiles are regular shapes, and walking them is
  * arithmetic over row and column; TvSpatialNav's geometry would answer the edges between them by
- * whichever box happens to score nearest. Up from the top of the keyboard or of the grid goes to the
- * bar, and Down from the bar comes back to whatever the remote left (`setPageEntry`). */
+ * whichever box happens to score nearest. There is no top bar here (the user's call, Dec 30): Up from the
+ * top of the keyboard or of the grid stays, and Left off the keyboard is the side rail, whose Main menu is
+ * the way to the other pages. */
 
 type Pick = { kind: 'genre' | 'title'; value: string };
 const samePick = (a: Pick | null, b: Pick | null) => !!a && !!b && a.kind === b.kind && a.value === b.value;
@@ -46,6 +49,15 @@ const LAST_ROW = KEYS.length - 1;
 const COLS = 3;
 /* The title's picture top-right comes once the remote has rested on a tile this long. */
 const ART_REST = 300;
+/* A card without its run and age holds its line of facts back for the detail, so that is asked for sooner:
+   past the steps of a held key. */
+const FACTS_REST = 120;
+/* A held key repeats every ~30-50ms; this long without one means it was let go (a set may drop the keyup). */
+const REPEAT_GONE = 150;
+/* A title whose wordmark is not on its card has it in its detail, asked for at that rest. Its name in type
+   waits this long for it, so it is not put up only to be swapped a moment later. */
+const NAME_WAIT = 900;
+const logoOf = (m: MediaItem | null | undefined) => imgW(m?.titleLogo ?? '', 'w300');
 /** That picture for a title, and the tiles whose pictures are downloaded ahead with it: the next presses'
  *  first (right, down, left, up), then the ones after. */
 const bigOf = (m: MediaItem | null | undefined) => imgW(m?.bgArt ?? m?.backdrop ?? '', 'w1280');
@@ -322,33 +334,167 @@ export default function TvSearch() {
   }, [keyAt]);
 
   /* ---- THE TITLE THE REMOTE IS ON: its name and facts over the grid, its picture top-right ---------- */
-  const infoRef = useRef<HTMLDivElement>(null);
+  /* Two blocks take turns, as the Prime page's panels do (lib/pvMotion): the one on screen fades where it is,
+     and the next title, written into the other, slides in from the side the remote is going. `items`: the
+     title each holds; `inAt`: when the front one comes (or came) in, Infinity until it is written; `at`: the
+     tile it is for; `hidden`: the remote is not on a tile. */
+  const infoRefs = useRef<(HTMLDivElement | null)[]>([null, null]);
+  const info = useRef({ front: 0, items: [null, null] as (MediaItem | null)[], inAt: 0, at: -1, hidden: true });
+  const writeTimer = useRef(0);
+  const pendingInfo = useRef<null | (() => void)>(null);
+  const repeatAt = useRef(-Infinity);
   const artRef = useRef<HTMLImageElement>(null);
   const artTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(artTimer.current), []);
   const warm = useWarmDetail();
+  const prefetchMeta = usePrefetchMeta();
+  const factsTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(factsTimer.current), []);
+  const metaOf = useMetaOf();
+  const qc = useQueryClient();
+  const infoOn = useRef<MediaItem | null>(null);
+  const nameTimer = useRef(0);
+  useEffect(() => () => window.clearTimeout(nameTimer.current), []);
+  /* The title's block, straight into its nodes: at the press with what the card knows, and again (`late`)
+     when its detail lands — the wordmark, a new season's pill, the run and the age may only be there. */
+  const writeInfo = useCallback((i: number, m: MediaItem, late: boolean) => {
+    const el = infoRefs.current[i];
+    if (!el) return;
+    info.current.items[i] = m;
+    const q = (s: string) => el.querySelector<HTMLElement>(s)!;
+    const d = metaOf(m);
+    const held = holdFacts(q('.pv-meta'), !factsIn(m, d));   // the line comes whole (lib/pvFacts)
+    const set = (s: string, text: string) => {
+      const n = q(s);
+      if (n.textContent === text) return;
+      n.textContent = text;
+      n.classList.toggle('is-late', late && !held && !!text);
+    };
+    const logo = q('.pv-logo') as HTMLImageElement;
+    const src = logoOf(m) || imgW(d?.titleLogo ?? '', 'w300');
+    if (logo.getAttribute('src') !== src) {
+      logo.removeAttribute('src');                 // never the last title's over this one's words
+      if (src) logo.src = src;
+    }
+    logo.style.display = src ? '' : 'none';
+    const name = q('.pv-title');
+    name.textContent = m.title ?? '';
+    window.clearTimeout(nameTimer.current);
+    name.style.display = !src && d ? '' : 'none';
+    if (!src && !d) nameTimer.current = window.setTimeout(() => { name.style.display = ''; }, NAME_WAIT);
+    const badge = badgeOf(m, d);
+    set('.pv-badge', badge);
+    q('.pv-tags').style.display = badge ? '' : 'none';
+    set('.pv-match', matchOf(t, m.rating ?? d?.rating));
+    set('.pv-genre', known(m.genre) ? genreT(known(m.genre)) : '');
+    set('.pv-year', known(m.year).slice(0, 4));
+    set('.pv-run', runOf(m, d));
+    set('.pv-age', ageOf(m, d) || ageOf(m));
+    set('.pv-synopsis', String(m.overview || d?.overview || ''));
+  }, [genreT, metaOf, t]);
+  useEffect(() => qc.getQueryCache().subscribe((e) => {
+    if (e.type !== 'updated' || e.action.type !== 'success' || e.query.queryKey[0] !== 'meta') return;
+    const m = infoOn.current;
+    const I = info.current;
+    // One not written yet reads it then.
+    if (m && I.items[I.front] === m && metaOf(m) === e.query.state.data) writeInfo(I.front, m, true);
+  }), [qc, metaOf, writeInfo]);
+  const fillInfo = useCallback(() => {
+    window.clearTimeout(writeTimer.current);
+    // Nothing is written between a held key's steps: no text, no wordmark to fetch.
+    if (pendingInfo.current && performance.now() - repeatAt.current < REPEAT_GONE) {
+      writeTimer.current = window.setTimeout(fillInfo, REPEAT_GONE);
+      return;
+    }
+    const f = pendingInfo.current;
+    pendingInfo.current = null;
+    f?.();
+  }, []);
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => { repeatAt.current = e.repeat ? performance.now() : -Infinity; };
+    const up = () => {
+      if (repeatAt.current === -Infinity) return;
+      repeatAt.current = -Infinity;
+      fillInfo();
+    };
+    window.addEventListener('keydown', down, true);
+    window.addEventListener('keyup', up, true);
+    return () => {
+      window.removeEventListener('keydown', down, true);
+      window.removeEventListener('keyup', up, true);
+      window.clearTimeout(writeTimer.current);
+    };
+  }, [fillInfo]);
+  const infoTo = useCallback((m: MediaItem | null, at: number) => {
+    const I = info.current;
+    const [a, b] = infoRefs.current;
+    if (!a || !b) return;
+    const els = [a, b];
+    const now = performance.now();
+    if (m && !I.hidden && infoOn.current === m) { I.at = at; return; }
+    window.clearTimeout(writeTimer.current);
+    pendingInfo.current = null;
+    const fadeOut = (el: HTMLElement, lead: number) => {
+      el.style.transition = `opacity ${OUT_MS}ms linear ${-lead}ms, transform ${IN_SLIDE_MS}ms ${IN_EASE}`;
+      el.style.opacity = '0';
+    };
+    if (!m) {
+      if (!I.hidden) fadeOut(els[I.front], 0);
+      I.hidden = true;
+      return;
+    }
+    const enter = I.hidden;
+    if (!enter && now >= I.inAt + IN_SEEN_MS) {
+      fadeOut(els[I.front], OUT_LEAD);
+      I.front = 1 - I.front;
+    }
+    const i = I.front;
+    const el = els[i];
+    const rows = enter ? 0 : Math.sign(Math.floor(at / COLS) - Math.floor(I.at / COLS));
+    const cols = enter || rows ? 0 : Math.sign(at - I.at);
+    const px = Math.min(window.innerHeight / 1080, window.innerWidth / 1920);   // tv.css --p
+    I.hidden = false;
+    I.at = at;
+    I.inAt = Infinity;
+    el.style.transition = 'none';
+    el.style.opacity = '0';
+    el.style.transform = `translate3d(${cols * IN_PX_H * px}px, ${rows * IN_PX_V * px}px, 0)`;
+    const comeIn = () => {
+      writeInfo(i, m, false);
+      void getComputedStyle(el).opacity;           // where it starts from, committed
+      const t0 = performance.now();
+      const delay = enter ? 0 : Math.max(0, Math.round(now + IN_AT - t0));
+      el.style.transition = `opacity ${IN_MS}ms linear ${delay}ms, transform ${IN_SLIDE_MS}ms ${IN_EASE} ${delay}ms`;
+      el.style.opacity = '1';
+      el.style.transform = 'translate3d(0, 0, 0)';
+      I.inAt = t0 + delay;
+    };
+    if (enter) { comeIn(); return; }
+    pendingInfo.current = comeIn;
+    writeTimer.current = window.setTimeout(fillInfo, WRITE_AT);
+  }, [fillInfo, writeInfo]);
   const showInfo = useCallback((m: MediaItem | null, at = -1) => {
     // On the section: its className never changes, so React never writes over this.
     pageRef.current?.classList.toggle('is-info', !!m);
     const art = artRef.current;
     window.clearTimeout(artTimer.current);
+    window.clearTimeout(factsTimer.current);
     art?.classList.remove('rdy');
-    const el = infoRef.current;
-    if (!m || !el || !art) return;
-    const q = (s: string) => el.querySelector<HTMLElement>(s)!;
-    q('.tv-sg-title').textContent = m.title ?? '';
-    q('.tv-sg-age').textContent = ageOf(m);
-    // '—' is the server's word for no genre.
-    q('.tv-sg-genre').textContent = m.genre && m.genre !== '—' ? genreT(m.genre) : '';
-    q('.tv-sg-year').textContent = m.year ? String(m.year).slice(0, 4) : '';
-    el.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: 'linear' });
+    infoTo(m, at);
+    infoOn.current = m;
+    if (!m || !art) { window.clearTimeout(nameTimer.current); return; }
     const src = bigOf(m);
     const near = (d: number) => bigOf(grid.current?.item(at + d));
     // On the move, no more than the next press's: the tiles coming up need the link too.
-    aheadPics('search', [src, near(1), near(COLS)]);
+    const logos = [1, COLS, -1, -COLS].map((d) => logoOf(grid.current?.item(at + d)));
+    aheadPics('search', [src, near(1), near(COLS), ...logos]);
+    const askFacts = (list: (MediaItem | null | undefined)[]) =>
+      prefetchMeta(list.flatMap((x) => (x && !factsIn(x) ? [{ id: apiIdOf(x), type: x.type }] : [])));
+    factsTimer.current = window.setTimeout(() => askFacts([m]), FACTS_REST);
     artTimer.current = window.setTimeout(() => {
+      askFacts([1, COLS, -1, -COLS].map((d) => grid.current?.item(at + d)));
       /* Rested on: the title is got ready to open, and the next presses' pictures are decoded. */
-      aheadPics('search', [src, ...NEXT_TILES.map(near)]);
+      aheadPics('search', [src, ...logos, ...NEXT_TILES.map(near)]);
       const el = document.activeElement;
       warm(m, undefined, () => document.activeElement === el);
       for (const url of [near(1), near(COLS)]) if (url) retainImage(url).decode?.().catch(() => { /* shown as it comes */ });
@@ -356,7 +502,7 @@ export default function TvSearch() {
       if (art.getAttribute('src') === src && art.complete) art.classList.add('rdy');
       else art.src = src;
     }, ART_REST);
-  }, [genreT, warm]);
+  }, [infoTo, warm, prefetchMeta]);
   useEffect(() => () => aheadPics('search', []), []);
 
   const onPageFocus = (e: ReactFocusEvent<HTMLElement>) => {
@@ -440,8 +586,7 @@ export default function TvSearch() {
     const c = Number(el.dataset.c);
     if (r >= 0) kbCol.current = c;
     if (e.key === 'ArrowUp') {
-      /* Search is not on the bar any more (it is in the side rail): Up lands on the bar's first item. */
-      go(r < 0 ? barItemHere() || document.querySelector<HTMLElement>('button.tv-nav-item') : r === 0 ? keyAt(-1, c < 3 ? 0 : 3) : keyAt(r - 1, c));
+      go(r < 0 ? null : r === 0 ? keyAt(-1, c < 3 ? 0 : 3) : keyAt(r - 1, c));
     } else if (e.key === 'ArrowDown') {
       if (r < 0) {
         const k = kbCol.current;
@@ -468,8 +613,7 @@ export default function TvSearch() {
     const chip = (n: number) => chipsRef.current?.querySelector<HTMLElement>(`.tv-sg-chip[data-i="${n}"]`);
     if (e.key === 'ArrowLeft') (i > 0 ? chip(i - 1) : side.current?.isConnected ? side.current : keyAt(0, 5))?.focus({ preventScroll: true });
     else if (e.key === 'ArrowRight') chip(i + 1)?.focus({ preventScroll: true });
-    else if (e.key === 'ArrowUp') (barItemHere() || document.querySelector<HTMLElement>('button.tv-nav-item'))?.focus({ preventScroll: true });
-    else {
+    else if (e.key === 'ArrowDown') {
       // Down off a chip means "show me these", as Right off a genre does.
       const p = chips[i];
       if (p && !isShown(p)) { choose(p); grid.current?.enter(true); } else grid.current?.enter();
@@ -477,10 +621,13 @@ export default function TvSearch() {
   };
 
   const onOpen = useCallback((m: MediaItem) => openModal(openItem(m)), [openModal]);
-  // Up off the grid's first row: the chips, or the bar when there are none.
-  const onGridUp = useCallback(() => {
-    if (!toChip()) (barItemHere() || document.querySelector<HTMLElement>('button.tv-nav-item'))?.focus({ preventScroll: true });
-  }, [toChip]);
+  // Up off the grid's first row: the chips, when there are any.
+  const onGridUp = useCallback(() => { toChip(); }, [toChip]);
+  /* No top bar on this page (tv.css `tv-bar-off`), as on Settings. */
+  useLayoutEffect(() => {
+    document.body.classList.add('tv-bar-off');
+    return () => document.body.classList.remove('tv-bar-off');
+  }, []);
 
   return (
     <section className="page active tv-srch" id="explore" aria-label="Explore" ref={pageRef} onFocus={onPageFocus} onBlur={onPageBlur}>
@@ -519,10 +666,21 @@ export default function TvSearch() {
       </div>
       <div className={`tv-sg${pending ? ' is-dim' : ''}`} ref={sgRef}>
         <span className="tv-sg-line" ref={lineRef} aria-hidden="true" />
-        <div className="tv-sg-info" ref={infoRef} aria-hidden="true">
-          <p className="tv-sg-title" />
-          <p className="tv-sg-facts"><span className="tv-sg-age" /><span className="tv-sg-genre" /><span className="tv-sg-year" /></p>
-        </div>
+        {[0, 1].map((i) => (
+          <div key={i} className="tv-sg-info" ref={(el) => { infoRefs.current[i] = el; }} aria-hidden="true">
+            <img className="pv-logo" alt="" decoding="async" onError={(e) => {
+              /* No wordmark after all: the name in type. */
+              e.currentTarget.style.display = 'none';
+              (e.currentTarget.nextElementSibling as HTMLElement).style.display = '';
+            }} />
+            <p className="pv-title" />
+            <p className="pv-meta">
+              <span className="pv-match" /><span className="pv-genre" /><span className="pv-year" /><span className="pv-run" /><span className="pv-age" />
+              <span className="pv-tags"><span className="pv-badge" /></span>
+            </p>
+            <p className="pv-synopsis" />
+          </div>
+        ))}
         <div className="tv-sg-top">
           {showChips ? (
             <div className="tv-sg-chips" ref={chipsRef} onKeyDown={onChipKey}>

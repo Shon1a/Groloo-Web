@@ -105,6 +105,7 @@ export function useContinueItems() {
       ...(c && {
         posterArt: c.posterArt, artFocusX: c.artFocusX, backdrop: c.backdrop || e.backdrop,
         titleLogo: c.titleLogo, overview: c.overview, tileArt: c.tileArt, bgArt: c.bgArt,
+        runtime: c.runtime, seasons: c.seasons, certification: c.certification,
       }),
     };
   }), [history, artById, addonArt]);

@@ -1,6 +1,6 @@
 import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { useMetaOf, useWarmDetail, useImdbTrailer, usePrefetchImdbTrailer } from '../lib/queries';
+import { apiIdOf, useMetaOf, usePrefetchMeta, useWarmDetail, useImdbTrailer, usePrefetchImdbTrailer } from '../lib/queries';
 import { continueRefs, fetchMoreTitles, usePageRows, type MoreTitles } from '../lib/pageRows';
 import { picBytes, wantPics } from '../lib/tilePics';
 import { useHistory } from '../stores/history';
@@ -16,10 +16,13 @@ import { barItemHere, openRail, setPageEntry, setPageToBar } from '../lib/tvBar'
 import { bootRowsStaged } from '../lib/bootGate';
 import { registerBackHandler } from '../lib/tvKeys';
 import { PAGE_EXIT, registerPageExit, takeArrival } from '../lib/tvPageSlide';
-import { quietFor, whenQuiet } from '../lib/tvQuiet';
+import { afterMotion, quietFor, whenQuiet } from '../lib/tvQuiet';
 import { useModal, openItem, type PvHead } from '../stores/modal';
 import { useContinueItems, useMyListItems, entryTarget } from '../lib/continueItems';
 import { usePlayer } from '../stores/player';
+import { ageOf, badgeOf, factsIn, holdFacts, known, matchOf, runOf } from '../lib/pvFacts';
+import { IN_AT, IN_EASE, IN_MS, IN_PX_H, IN_PX_V, IN_SEEN_MS, IN_SLIDE_MS, OUT_LEAD, OUT_MS, WRITE_AT } from '../lib/pvMotion';
+import { setBackdropTrailer } from '../lib/backdropTrailer';
 import type { MediaItem, MetaDetail } from '../lib/types';
 import '../styles/prime.css';
 
@@ -33,7 +36,7 @@ import '../styles/prime.css';
  * rows and its picture top-right. The rows are 384x216 tiles 416 apart, rows 282 apart, and the focused
  * one always sits on the same line under a ring that never moves; rows above it are gone, rows below it
  * at half. The panel is stacked from the bottom: the title's wordmark (its name where it has none), a
- * NEW MOVIE / NEW SERIES pill, the facts line, two lines of synopsis, the included line.
+ * NEW MOVIE / NEW SERIES pill, the facts line, three lines of synopsis, the included line.
  *   The FEATURED ROW is the exception: its focused title is a 1024x576 card on the focus line, with
  * the wordmark, pill and facts in the card, and the rest are 384x576 posters starting 32 past it. While
  * it holds the remote there is no panel and no picture top-right, and the row above stays, at half.
@@ -67,10 +70,6 @@ import '../styles/prime.css';
  * anything moves. */
 
 /* `resume`: Continue Watching's watched fraction per item (0-1), drawn as a bar on the tile. */
-/* '—' is the server's word for a year it does not know (once for a genre too, and still so in older watch
-   histories): the word is left out. */
-const known = (v: string | number | undefined) => (v && v !== '—' ? String(v) : '');
-
 type PvRow = { key: string; title: string; items: MediaItem[]; feat?: boolean; resume?: number[]; all: MediaItem[] };
 
 /* `items` is what is on the page, `all` what is known of the row: it starts ROW_CAP long and goes on as it
@@ -93,6 +92,9 @@ const ROW_CAP = 14;
    key — up to ROW_MAX. The server is asked for the next ones while this many are still in hand. */
 const ROW_GROW = 10;
 const ROW_NEAR_END = 9;
+/* It is put on once the remote is still — ten tiles more is the whole strip drawn again, and it landed in
+   the slide of the press that asked for it — unless the end is this near: a held key must not reach it. */
+const ROW_AT_END = 4;
 const ROW_IN_HAND = 14;
 const ROW_MAX = 100;
 /* Pictures kept drawn along a row, either side of its focus. */
@@ -119,17 +121,6 @@ const BUILD_STEP = 2;
 const MOVE_MS = 380;
 /* A held key steps this often, whatever the axis. */
 const HOLD_MS = 210;
-/* The title panel. Out: fades where it is, a frame ahead of the rows (it starts 15ms in). In: from the
-   side the rows come from, easing out — a sideways press slides it sideways, Up/Down slides it
-   vertically. */
-const OUT_MS = 200;
-const OUT_LEAD = 15;
-const IN_AT = 210;
-const IN_MS = 200;
-const IN_SLIDE_MS = 200;
-const IN_PX_V = 39;
-const IN_PX_H = 32;
-const IN_EASE = 'cubic-bezier(.11, .14, .26, 1)';
 /* Out of the featured row there is no panel to fade first: the new one comes in this soon. */
 const IN_AT_FROM_FEAT = 55;
 /* The featured card's two faces. The old one fades (190ms, linear) drifting the way the rows go, both
@@ -146,13 +137,6 @@ const FACE_PX_ART = 38;
 const SLIVER_BACK_AT = 115;
 /* Its "gone": below one step of brightness in 255 (sliverBack). */
 const SLIVER_GONE = 0.002;
-/* A panel this far into its in is still all but invisible (under 10%): a press then simply gives it the
-   new title, as before its in. A hold steps right as each in starts, and so never has the two panels
-   trade places on every step (measured: a quarter more main-thread frames through a held Down). */
-const IN_SEEN_MS = 20;
-/* After a tap, the next title is written into the hidden panel this late — past the press's own frame,
-   so drawing it never holds up the start of the move. */
-const WRITE_AT = 50;
 /* The picture top-right: it dims 290ms after a move (190ms, linear) and the next fades in once the
    remote has rested 440ms (190ms, linear), crossing the last if that is still going. */
 const ART_OUT_AT = 290;
@@ -203,10 +187,9 @@ const CLOSE_EASE = 'cubic-bezier(.2, .6, .3, 1)';
    comes 185ms into that (150ms, linear). However long the pictures take, the page shows SKEL_MAX_MS
    after its rows came, with what it has. x, y, width, height, corner. */
 const SKELETON: [number, number, number, number, number][] = [
-  /* The panel's four forms sit on the real panel (.pv-info, measured at 1920): the big one over the
-     wordmark (~190-301), the third on the facts line (317), the last on the synopsis (369-441). Was
-     137px lower (253/310/454/508), running into the first row's title. */
-  [147, 116, 300, 33, 12], [147, 173, 500, 120, 16], [147, 317, 300, 33, 12], [147, 371, 246, 86, 12],
+  /* The panel's forms sit on the real panel (.pv-info, measured at 1920): the wordmark (190-265), the
+     facts line (281), the synopsis (333-441). */
+  [147, 190, 250, 75, 16], [147, 281, 500, 33, 12], [147, 335, 246, 106, 12],
   /* Row 0's tiles sit at y 612. The row below is always the featured row (y 894): its card (prime.css
      .pv-card, 1024x576) and then its posters (576 tall, the strip's first in view at x 1200). */
   ...[0, 1, 2, 3, 4].map((k): [number, number, number, number, number] => [TILE.x + k * TILE.pitch, 612, TILE.w, TILE.h, 12]),
@@ -297,58 +280,25 @@ const tileH = (r: PvRow) => (r.feat ? POSTER_H : TILE.h);
 const tileSrc = (r: PvRow, m: MediaItem) => imgW(r.feat ? m.poster : m.tileArt ?? m.backdrop, 'w500');
 const bgSrc = (m: MediaItem) => imgW(m.bgArt ?? m.backdrop, 'w1280');
 
-const DAY = 864e5;
-const within = (date: string | null | undefined, days: number) => {
-  const at = date ? Date.parse(date) : NaN;
-  return at <= Date.now() && Date.now() - at < days * DAY;
-};
-/* The reference's pill, on a tile and in the panel. A card knows a new film or a new show; a new season
-   or episode only the title's detail knows (glance.ts's spans). */
-const badgeOf = (m: MediaItem, d?: MetaDetail) => {
-  if (m.type === 'movie') return within(m.released, 45) ? 'New movie' : '';
-  if (within(m.released, 60)) return 'New series';
-  const last = d?.airing?.last;
-  if (last && within(last.seasonStart, 30)) return last.season > 1 ? 'New season' : 'New series';
-  return last && within(last.date, 7) ? 'New episode' : '';
-};
-/* From the title's detail, or before it lands, from the card (the home feed carries them). */
-const runOf = (m: MediaItem, d?: MetaDetail) => {
-  const s = d ?? m;
-  return m.type === 'movie' ? s.runtime || ''
-    : s.seasons ? `${s.seasons} season${s.seasons > 1 ? 's' : ''}` : '';
-};
-/* The age as the reference writes it, an age and a plus. A board that rates by age keeps its number
-   ("12", "12A", "16" → 12+, 16+); the US letters take the ages Prime Video gives them (its maturity
-   ratings: G, TV-Y, TV-G all ages; TV-Y7, PG, TV-PG 7+; PG-13 13+; TV-14 16+; R, NC-17, TV-MA 18+). */
-const US_AGE: Record<string, string> = {
-  G: 'ALL', 'TV-G': 'ALL', 'TV-Y': 'ALL', U: 'ALL',
-  'TV-Y7': '7+', 'TV-Y7-FV': '7+', PG: '7+', 'TV-PG': '7+',
-  'PG-13': '13+', 'TV-14': '16+', R: '18+', 'NC-17': '18+', 'TV-MA': '18+',
-};
-export const ageOf = (m: MediaItem, d?: MetaDetail) => {
-  const c = (d ? d.certification : m.certification)?.trim().toUpperCase();
-  if (!c) return '';
-  const n = /^\d+/.exec(c)?.[0];
-  return n ? (Number(n) ? `${Number(n)}+` : 'ALL') : US_AGE[c] ?? '';
-};
-
 /* The facts only the title's detail has: its runtime (or seasons) and age rating. Written with the rest
    when the detail or the card has them (the home feed carries them once the server has learned them);
-   otherwise when the detail lands, at rest — at the END of the facts line, so
-   they move nothing else, fading in. The featured card has the age alone. */
+   otherwise the whole line waits for the detail and comes in at once (holdFacts); only past that wait do
+   they follow, at its END, fading in. The featured card has the age alone. */
 const writeLate = (el: HTMLElement, m: MediaItem, d: MetaDetail | undefined, late: boolean) => {
+  const line = el.querySelector<HTMLElement>('.pv-meta, .pv-face-tags');
+  const held = !!line && holdFacts(line, !factsIn(m, d));
   const pairs: [string, string][] = [['.pv-run', runOf(m, d)], ['.pv-age', ageOf(m, d)]];
   for (const [sel, s] of pairs) {
     const n = el.querySelector<HTMLElement>(sel);
     if (!n || n.textContent === s) continue;
     n.textContent = s;
-    n.classList.toggle('is-late', late && !!s);
+    n.classList.toggle('is-late', late && !held && !!s);
   }
 };
 
 /* A panel's facts, as written (writeInfo, writeLate). */
 const factsOf = (el: HTMLElement): PvHead['facts'] =>
-  (['genre', 'year', 'run', 'age'] as const).map((key) => ({ key, text: el.querySelector(`.pv-${key}`)?.textContent ?? '' }));
+  (['match', 'genre', 'year', 'run', 'age'] as const).map((key) => ({ key, text: el.querySelector(`.pv-${key}`)?.textContent ?? '' }));
 
 /* What OK set going here (PrimeTest's openTitle), for Back to put back: the title open, what moves, what
    faded, the panel that rose, its synopsis as it was before it opened, and over the featured card the
@@ -631,6 +581,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   };
   /* Looks at the row the remote is on, as it is when called. */
   const nearEnd = useRef(() => {});
+  const growWait = useRef(() => {});
+  useEffect(() => () => growWait.current(), []);
   /* 0 until a frame after the first paint (the shapes are on screen first, as the whole build used to
      wait); then the first screen's rows together, then one more each frame. A press does not race this:
      the remote is in the bar until the page shows itself, which waits for the first screen's pictures —
@@ -700,8 +652,14 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
 
   const st = useRef({ row: 0, cols: [] as number[] });
   nearEnd.current = () => {
+    growWait.current();
+    const look = () => {
+      const row = rows[st.current.row];
+      if (row) growRow(row, st.current.cols[st.current.row] ?? 0);
+    };
     const row = rows[st.current.row];
-    if (row) growRow(row, st.current.cols[st.current.row] ?? 0);
+    if (row && row.items.length - 1 - (st.current.cols[st.current.row] ?? 0) <= ROW_AT_END) look();
+    else growWait.current = whenQuiet(look, SETTLE_MS, true);
   };
   /* What is on screen now, to tell what a press changed. */
   const shown = useRef({ row: -1, col: -1, key: '', item: null as MediaItem | null });
@@ -740,14 +698,23 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const trailer = useImdbTrailer(trailersOn ? dwelt?.imdb : undefined);
   const trailerUrl = trailer.data?.url || undefined;
   const prefetchTrailers = usePrefetchImdbTrailer();
+  const prefetchMeta = usePrefetchMeta();
+  /* Taken away by hand at the press, and React told once the movement is over: its render of the page ran
+     inside the slide of every press that ended a trailer, seen or still loading. */
+  const leaveTrailer = useRef(() => {});
+  const stopWait = useRef(() => {});
+  useEffect(() => () => stopWait.current(), []);
+  const [take, setTake] = useState(0);
   const stopTrailer = useCallback(() => {
     if (!playingRef.current) return;
     playingRef.current = false;
     waiting.current = false;
+    leaveTrailer.current();
     slotRef.current?.classList.remove('is-live');
     /* If a trailer was carrying the title screen's backdrop, let that screen show its own picture again. */
     document.body.classList.remove('pv-trailer-bg');
-    setPlaying(false);
+    stopWait.current();
+    stopWait.current = afterMotion(() => setPlaying(false));
   }, []);
   /* `wait`: ms to hold it back, loading, before it plays (0: a held OK, at once). */
   const playTrailer = (wait = 0, auto = false) => {
@@ -769,24 +736,27 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     autoAt.current = 0;
     setTrailerWait(wait);
     trailerLog(`video made, up to ${trailerCeilingPx()}px`);
+    stopWait.current();
     setSound(true);
+    setTake((n) => n + 1);                    // a new one, even if React was not told of the last one's end
     setPlaying(true);
   };
-  useVideoTrailer(
+  const { leave } = useVideoTrailer(
     slotRef,
     rootRef as RefObject<HTMLElement | null>,
-    playing ? trailerUrl : undefined,
+    playing && playingRef.current ? trailerUrl : undefined,
     dwelt?.title ?? '',
     {
       renditions: trailer.data?.urls,
       startAt: INTRO_SKIP,                     // past the green rating card and the studio logos
       cropScale: 1,                            // TV: the crop is laid out, never transformed
       coverAspect: coverOf(trailer.data?.aspect),
-      maxRenditionPx: trailerCeilingPx(),      // 720p at most, less on a slow connection
+      maxRenditionPx: trailerCeilingPx(),      // 1080p where it is on time, less on a slow connection
       onLoad: noteTrailerLoad,
       sound,
       fadeSoundMs: TRAILER_FADE_MS,
-      restartKey: dwelt?.id != null ? String(dwelt.id) : undefined,
+      restartKey: `${dwelt?.id ?? ''}:${take}`,
+      calmRelease: true,
       holdMs: trailerWait,
       rollInHold: true,
       onFail: stopTrailer,
@@ -794,6 +764,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       onShown: (on) => { if (on) waiting.current = false; else stopTrailer(); },
     },
   );
+  leaveTrailer.current = leave;
   const playTrailerRef = useRef(playTrailer);
   playTrailerRef.current = playTrailer;
   /* Not under the start-up splash: the count begins as it goes. (Before the effect below, which reads it.) */
@@ -849,11 +820,12 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     q('.pv-callout').textContent = callout;
     q('.pv-callout').style.display = callout ? '' : 'none';
     q('.pv-tags').style.display = badge || callout ? '' : 'none';
+    q('.pv-match').textContent = matchOf(t, m.rating ?? d?.rating);
     q('.pv-genre').textContent = known(m.genre);
     q('.pv-year').textContent = known(m.year);
     writeLate(el, m, d, false);
     q('.pv-synopsis').textContent = m.overview ?? '';
-  }, [metaOf]);
+  }, [metaOf, t]);
 
   const fade = (el: HTMLElement | null, to: number, ms: number, delay = 0) => {
     if (!el) return;
@@ -1056,7 +1028,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     if (L.panel && late) {
       writeLate(L.panel, item, late, true);
       const facts = factsOf(L.panel);
-      useModal.setState((m) => (m.target?.pv && m.target.id === L.id ? { target: { ...m.target, pv: { ...m.target.pv, facts } } } : m));
+      useModal.setState((m) => (m.target?.pv && m.target.id === L.id ? { target: { ...m.target, pv: { ...m.target.pv, facts, wait: false } } } : m));
     }
     const onCard = row === featAt;
     const A = onCard ? face.current : info.current;
@@ -1348,6 +1320,11 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
         if (shown.current.item !== item) return;
         for (const [r, c] of near) { const m = rows[r]?.items[c]; if (m && r !== featAt) artPic(bgSrc(m)); }
       });
+      /* And their details, for a card without its run and age: its line of facts waits for them. */
+      prefetchMeta(near.flatMap(([r, c]) => {
+        const m = rows[r]?.items[c];
+        return m && !factsIn(m) ? [{ id: apiIdOf(m), type: m.type }] : [];
+      }));
       /* Their trailers' addresses too: up to a second of the next one's wait. */
       if (trailersOn) prefetchTrailers(near.map(([r, c]) => rows[r]?.items[c]?.imdb));
       /* On the featured row both panels are hidden: each takes a title one press away, above and below —
@@ -1402,9 +1379,11 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
      DRAWN — a decode off the main thread, then a paint into the tile's strip — while the remote is still,
      nearest first, a group at a time. They used to be put on whole rows at once, and a run to the bottom
      set off two hundred of them that landed in the run back up (a 44ms main-thread task inside it).
-     While it moves only what is about to be looked at is drawn: the rows by the focus, their first
-     screenful, MOVING_DRAWS a frame. Before Dec 29 nothing was, nor downloaded, and a tab walked as it
-     opened was grey all the way down.
+     A SINGLE PRESS HAS ITS SLIDE TO ITSELF: nothing is planned, decoded or drawn until it is over (Dec 30:
+     all three ran inside every one, the plan again each 48ms). Only while the remote keeps moving — a held
+     key, or presses faster than a slide — is what is about to be looked at drawn on the way: the rows by
+     the focus, their first screenful, MOVING_DRAWS a frame. Before Dec 29 nothing was, nor downloaded, and
+     a tab walked as it opened was grey all the way down.
      DECODED ONCE, AND KEPT. An <img> leaves its decoded pixels to the browser, which keeps them in a
      cache with a budget: on a TV-sized one (PC at --force-gpu-mem-discardable-limit-mb=16) the second
      walk down decoded 42 of the first walk's 78 pictures again. A tile holds its own pixels instead: the
@@ -1426,6 +1405,11 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     /* Decoded, not drawn yet. */
     const ready = new Map<HTMLCanvasElement, { url: string; bmp: ImageBitmap | null }>();
     const still = () => quietFor() >= SETTLE_MS;
+    /* When the remote last set off from rest, and last moved: `running on` is moving for longer than a slide. */
+    let setOff = -Infinity;
+    let movedAt = -Infinity;
+    const runningOn = () => pressHeld.current || performance.now() - setOff > SETTLE_MS;
+    const tillStill = () => new Promise<void>((r) => { setTimeout(r, Math.max(16, SETTLE_MS - quietFor())); });
     const frame = () => new Promise<void>((r) => { requestAnimationFrame(() => r()); });
     /* Each row's tiles; and the featured row's left strip shows the same posters: each is copied from
        its original as that one is drawn, never fetched or decoded again. */
@@ -1526,12 +1510,13 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       if (running) return;
       running = true;
       while (!dead) {
+        const moved = new Promise<'moved'>((r) => { press = () => r('moved'); });
+        if (!still() && !runningOn()) { await Promise.race([tillStill(), moved]); continue; }
         const at = where();
         const groups = plan();
         want();
         const group = groups[0];
         if (!group) break;
-        const moved = new Promise<'moved'>((r) => { press = () => r('moved'); });
         await Promise.all(group.tiles.filter((tl) => ready.get(tl.cv)?.url !== tl.cv.dataset.src).map(async ({ cv, w: tw, h: th }) => {
           const url = cv.dataset.src!;
           const blob = await Promise.race([picBytes(url), moved]);
@@ -1554,19 +1539,21 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
             await frame();
             if (!dead) drawn.slice(i, i + MOVING_DRAWS).forEach((tl) => draw(tl.cv));
           }
-        } else await new Promise((r) => setTimeout(r, 48));     // off screen: at the next stop, or once near
+        } else await Promise.race([tillStill(), moved]);        // off screen: at the next stop, or once near
       }
       running = false;
-      if (!dead) letGo();
+      if (!dead) { cancel(); cancel = whenQuiet(letGo, SETTLE_MS, true); }
     };
     /* Runs until every tile near has its picture; woken by each press that moves the remote. */
     wakePics.current = () => {
+      const now = performance.now();
+      if (now - movedAt > SETTLE_MS) setOff = now;
+      movedAt = now;
       /* Walked back along a long row: its tiles are shown again as they come near, not at the stop. */
       const r = st.current.row;
       if ((tilesOf[r]?.length ?? 0) > KEEP_AHEAD) tilesOf[r].forEach((cv, c) => {
         if (kept(r, c)) [cv, twins.get(cv)].forEach((el) => el?.parentElement?.classList.remove('is-far'));
       });
-      want();
       press();
       void pump();
     };
@@ -1796,8 +1783,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
      from it in one frame: body.pv-landed, which brings in its cast and its buttons (prime.css).
      .pv-titled while a title is open. ---- */
   const leaving = useRef(notLeaving());
-  /* The panel's synopsis, two lines, opened to the whole (six at most, prime.css): split where its
-     third line starts, the two lines kept as they stand and the rest under them — fading in, or not,
+  /* The panel's synopsis, three lines, opened to the whole (six at most, prime.css): split where its
+     fourth line starts, the three lines kept as they stand and the rest under them — fading in, or not,
      where the panel is not on screen yet. */
   const openSynopsis = (panel: HTMLElement, fadeIn: boolean) => {
     const L = leaving.current;
@@ -1807,7 +1794,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     const text = node.textContent ?? '';
     L.syn = text;
     syn.classList.add('is-open');
-    const third = syn.getBoundingClientRect().top + 1.5 * parseFloat(getComputedStyle(syn).lineHeight);
+    const fourth = syn.getBoundingClientRect().top + 2.5 * parseFloat(getComputedStyle(syn).lineHeight);
     const r = document.createRange();
     let lo = 0;
     let hi = text.length;
@@ -1815,7 +1802,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       const mid = (lo + hi) >> 1;
       r.setStart(node, mid);
       r.setEnd(node, mid + 1);
-      if (r.getBoundingClientRect().top >= third) hi = mid;
+      if (r.getBoundingClientRect().top >= fourth) hi = mid;
       else lo = mid + 1;
     }
     if (lo >= text.length) return;
@@ -1831,7 +1818,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const handOver = () => {
     const L = leaving.current;
     if (useModal.getState().target?.id !== L.id) return;
-    const head = document.querySelector<HTMLElement>('.tv-dm.is-pv .pv-head');
+    const head = document.querySelector<HTMLElement>('.tv-det.from-panel .pv-head');
     if (!head) {
       timers.current.hand = window.setTimeout(handOver, 50);
       return;
@@ -1864,6 +1851,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       badge: q('.pv-badge')?.textContent ?? '',
       callout: q('.pv-callout')?.textContent ?? '',
       facts: factsOf(el),
+      wait: !!el.querySelector('.pv-meta.is-wait'),
       synopsis: q('.pv-synopsis')?.textContent ?? '',
     };
   };
@@ -1953,6 +1941,9 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   useEffect(() => useModal.subscribe((m) => {
     const L = leaving.current;
     const P = L.panel;
+    /* Another title than the one the trailer is for — opened from that one (More Like This), or from outside
+       this page (post-play, the screensaver, a link): it ends here, or it played on, heard, under the new one. */
+    if (m.target && m.target.id !== L.id) stopTrailer();
     if (L.id === '') return;
     if (m.target) {
       if (m.target.id !== L.id && P) P.style.visibility = 'hidden';
@@ -1980,7 +1971,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       const a = track.animate([{ opacity: 0 }, { opacity: 1 }], { duration: OPEN_FADE_MS, easing: 'linear', fill: 'both' });
       a.onfinish = () => { track.style.opacity = ''; a.cancel(); };
     }
-    /* Down: the panel comes home from HEAD_Y, its opened synopsis folding back to two lines. */
+    /* Down: the panel comes home from HEAD_Y, its opened synopsis folding back to three lines. */
     if (P) {
       P.style.visibility = '';
       const a = P.animate([{ transform: `translate3d(0px, ${L.dy}px, 0px)` }, { transform: 'translate3d(0px, 0px, 0px)' }], { duration: OPEN_MS, easing: CLOSE_EASE, fill: 'both' });
@@ -2002,6 +1993,11 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     }
     leaving.current = notLeaving();
   }), [rows, writeInfo]);
+
+  /* It ends too when a film starts over it (both were heard), and when the title screen leaves its main view
+     for a page of its own, which covers the picture (TvDetail). */
+  useEffect(() => usePlayer.subscribe((s) => { if (s.source) stopTrailer(); }), [stopTrailer]);
+  useEffect(() => setBackdropTrailer(stopTrailer), [stopTrailer]);
 
   /* ---- ONE STEP OF THE REMOTE ---- */
   const lastStep = useRef(0);
@@ -2181,12 +2177,13 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
           <div key={n} className="pv-info" ref={(el) => { infoRefs.current[n] = el; }}>
             <img className="pv-logo" alt="" decoding="async" onError={logoFailed} />
             <p className="pv-title" />
-            <p className="pv-tags"><span className="pv-badge" /><span className="pv-callout" /></p>
             <p className="pv-meta">
+              <span className="pv-match" />
               <span className="pv-genre" />
               <span className="pv-year" />
               <span className="pv-run" />
               <span className="pv-age" />
+              <span className="pv-tags"><span className="pv-badge" /><span className="pv-callout" /></span>
             </p>
             <p className="pv-synopsis" />
           </div>

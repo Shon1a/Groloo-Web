@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { trailerLog } from '../../lib/trailerLog';
+import type { TrailerLoad } from '../../lib/trailerSpeed';
 import { useT } from '../../i18n/i18n';
 import { claimPreviewSlot, releasePreviewSlot } from '../../lib/tvPreviewPolicy';
 import { acquirePreview, releasePreview, sharedPreviewEnabled } from '../../lib/tvPreviewElement';
@@ -271,7 +272,9 @@ export interface VideoTrailerOptions {
   onShown?: (shown: boolean) => void;
   /** Told once how long the file took from the mount to be ready to play at `startAt` — or, with
    *  `ready` false, how long it had been loading when it was taken away (lib/trailerSpeed). */
-  onLoad?: (ms: number, ready: boolean) => void;
+  onLoad?: (load: TrailerLoad) => void;
+  /** Give the decoder back only once the remote is still, not inside the press's own movement. */
+  calmRelease?: boolean;
 }
 
 /* ---- A VOLUME RAMP -------------------------------------------------------------------------------
@@ -328,6 +331,9 @@ export function useVideoTrailer(
   onShownRef.current = opts?.onShown;
   const onLoadRef = useRef(opts?.onLoad);
   onLoadRef.current = opts?.onLoad;
+  const calm = !!opts?.calmRelease;
+  /* Takes the mounted trailer away, now, without a render: see `leave`. */
+  const leaveRef = useRef<(() => void) | null>(null);
   /* Held in a ref, not read from `opts` inside the effect: the renditions arrive in a fresh
    * object on every render, and the effect deliberately runs only when `src` changes (anything
    * else would restart the video). The ref keeps the two in step without widening the deps. */
@@ -384,11 +390,13 @@ export function useVideoTrailer(
     let detachListeners: (() => void) | null = null;
     /* When the file began loading; 0 before that and once `onLoad` has been told. */
     let loadFrom = 0;
+    let openedMs = 0;
+    let loadPx = 0;
     const loaded = (ready: boolean) => {
       if (!loadFrom) return;
       const ms = performance.now() - loadFrom;
       loadFrom = 0;
-      onLoadRef.current?.(ms, ready);
+      onLoadRef.current?.({ ms, openedMs, px: loadPx, ready });
     };
     /* Re-runs `place` when the slot changes size (a card that grows, a resize). */
     let resizeObs: ResizeObserver | null = null;
@@ -417,6 +425,7 @@ export function useVideoTrailer(
       const chosen0 = (boxPx0 > 0 || targetRendition
         ? pickTrailerRendition(renditionsRef.current, needed0, src, maxRendition)
         : src) || src;
+      loadPx = labelWidth(Object.entries(renditionsRef.current ?? {}).find(([, u]) => u === chosen0)?.[0] ?? '');
 
       let v: HTMLVideoElement;
       if (sharedPreviewEnabled()) {
@@ -677,6 +686,7 @@ export function useVideoTrailer(
           try { v.currentTime = startAt; } catch { /* a browser that refuses just plays from 0 */ }
         }
         begun = true;
+        openedMs = performance.now() - loadFrom;
         trailerLog('file opened');
         onCanPlay();
         // Muted autoplay is permitted everywhere, but a set can still refuse (power saving, an
@@ -706,7 +716,12 @@ export function useVideoTrailer(
       revealTimer = window.setTimeout(fallback, holdMs + (roll ? ROLL_FALLBACK : REVEAL_FALLBACK));
     }, mountDelay);
 
-    return () => {
+    /* The effect's cleanup, and what the hook's `leave` runs early: a caller that must not render inside
+     * a press takes the trailer away by hand and tells React after the movement. Once, whoever is first. */
+    let left = false;
+    const leave = () => {
+      if (left) return;
+      left = true;
       /* Latching `done` here is what stops the per-frame watcher above. This path does NOT run
        * `teardown` (it predates it and tears the element down itself), so without this the `rAF`
        * fallback would keep rescheduling against a removed element for the life of the page. The
@@ -740,13 +755,15 @@ export function useVideoTrailer(
           dying.remove();
           releasePreviewSlot(slotIdRef.current, () => {
             try { dying.pause(); dying.removeAttribute('src'); dying.load(); } catch { /* ignore */ }
-          });
+          }, calm);
         }
       }
       videoRef.current = null;
       hero?.classList.remove('has-trailer', 'trailer-soon');
       if (revealed.current) onShownRef.current?.(false);
     };
+    leaveRef.current = leave;
+    return leave;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src, restartKey]);
 
@@ -767,5 +784,7 @@ export function useVideoTrailer(
     const v = videoRef.current;
     if (v && !v.muted) rampVolume(v, 0, ms);
   }, []);
-  return { muted, toggleMute, fadeOutSound };
+  /** Take the trailer away at once — picture, sound and all — ahead of the render that drops `src`. */
+  const leave = useCallback(() => leaveRef.current?.(), []);
+  return { muted, toggleMute, fadeOutSound, leave };
 }

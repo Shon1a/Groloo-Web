@@ -325,10 +325,20 @@ export function useAddonMeta(
  *
  * `prefetchQuery` is a no-op on a key that is already cached and fresh, so walking back and forth
  * across a row costs nothing after the first pass. */
+/* The same read, answered: for a surface that waits for a title's facts before it puts the title up (the
+ * slideshow's slides). Undefined when it fails. */
+export function useReadMeta() {
+  const { lang } = useLang();
+  const qc = useQueryClient();
+  return useCallback((id: MediaItem['id'], type?: MediaItem['type']): Promise<MetaDetail | undefined> => (
+    id == null || id === '' ? Promise.resolve(undefined) : qc.fetchQuery(metaQuery(id, type, lang)).catch(() => undefined)
+  ), [qc, lang]);
+}
+
 export function usePrefetchMeta() {
   const { lang } = useLang();
   const qc = useQueryClient();
-  return useCallback((items: Array<Pick<MediaItem, 'id' | 'type'>>) => {
+  return useCallback((items: Array<{ id?: MediaItem['id']; type?: MediaItem['type'] }>) => {
     for (const it of items) {
       if (it?.id == null || it.id === '') continue;
       // Fire and forget: a failed warm-up must never surface anywhere. The real read

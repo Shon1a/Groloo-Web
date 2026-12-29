@@ -1,3 +1,5 @@
+import { afterMotion } from './tvQuiet';
+
 /* WHO IS ALLOWED TO PLAY A ROW PREVIEW, WHEN, AND HOW MANY AT ONCE.
  *
  * THE MEASUREMENT THIS FILE EXISTS TO ANSWER. The row preview is the single most expensive thing on
@@ -245,7 +247,6 @@ function soon(fn: () => void): void {
 export function claimPreviewSlot(id: string): boolean {
   if (!IS_TV) return true;
   for (const [key, run] of Array.from(pendingRelease.entries())) {
-    if (key === id) continue;
     pendingRelease.delete(key);
     try { run(); } catch { /* a teardown must never block the next preview */ }
     if (owner === key) owner = null;
@@ -279,16 +280,23 @@ export function claimPreviewSlot(id: string): boolean {
  * Give the slot back. `run` is the actual teardown; it is deferred OFF THE KEYPRESS FRAME, because
  * this is called from a React cleanup that runs inside the commit for the very press the viewer is
  * watching. It still runs immediately if anybody claims the slot in the meantime.
+ *
+ * `calm`: not in the movement that press starts, either. The first idle moment after a press is INSIDE its
+ * slide (measured 80-230ms in, of a 380ms one), so it waits for the remote to be still — CALM_CAP_MS at most.
  */
-export function releasePreviewSlot(id: string, run: () => void): void {
+const CALM_CAP_MS = 2000;
+export function releasePreviewSlot(id: string, run: () => void, calm = false): void {
   /* The website tears the pipeline down exactly where it always did — inside the cleanup, on the
    * spot. See the note at the head of this file. */
   if (!IS_TV) { run(); return; }
-  if (pendingRelease.has(id)) return;
+  /* One still waiting is an older element's: it goes now, or its decoder would never be given back. */
+  const older = pendingRelease.get(id);
+  if (older) { pendingRelease.delete(id); try { older(); } catch { /* as above */ } }
   pendingRelease.set(id, run);
-  soon(() => {
+  const later = calm ? (fn: () => void) => { afterMotion(() => soon(fn), undefined, CALM_CAP_MS); } : soon;
+  later(() => {
     const pending = pendingRelease.get(id);
-    if (!pending) return;               // a claim already forced it
+    if (pending !== run) return;        // a claim already forced it (and the next preview may be waiting here)
     pendingRelease.delete(id);
     try { pending(); } catch { /* as above */ }
     if (owner === id) owner = null;

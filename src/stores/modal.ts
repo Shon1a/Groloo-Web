@@ -41,8 +41,10 @@ export interface PvHead {
   name: string;
   badge: string;
   callout: string;
-  facts: { key: 'genre' | 'year' | 'run' | 'age'; text: string }[];
+  facts: { key: 'match' | 'genre' | 'year' | 'run' | 'age'; text: string }[];
   synopsis: string;
+  /** the panel was still holding its facts back for the detail (lib/pvFacts holdFacts) */
+  wait?: boolean;
 }
 
 interface ModalState {

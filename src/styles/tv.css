@@ -3253,6 +3253,68 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
   to   { opacity: 1; }
 }
 
+/* ---- THE TITLE PANEL'S BLOCK — the wordmark, the pill, the facts, the synopsis: the Prime page's panel
+   (prime.css `.pv-info`) and the head of the title screen, wherever that was opened from. Here rather than in
+   prime.css because a title can be open before that page's file has come (search, a link). Every size is a TV
+   pixel at 1920x1080 times --p. ---- */
+.tv-dm.is-pv {
+  --p: calc(100vw / 1920);
+  padding: calc(84 * var(--p)) 0 0 calc(147 * var(--p));
+}
+.tv-dm.is-pv .tv-dm-col { width: calc(900 * var(--p)); }
+/* The block: the panel's own layout (below), its type unshadowed as the panel's is. */
+.pv-head {
+  display: flex; flex-direction: column; align-items: flex-start;
+  width: calc(900 * var(--p));
+  text-shadow: none;
+}
+.pv-head h2 { display: contents; }
+.tv-dm.is-pv .tv-dm-credits { margin-top: calc(20 * var(--p)); }
+@keyframes pvTitleIn { from { opacity: 0; } to { opacity: 1; } }
+.pv-logo { display: block; max-width: calc(250 * var(--p)); max-height: calc(75 * var(--p)); }
+.pv-title {
+  margin: 0; max-width: calc(640 * var(--p));
+  font-size: calc(58 * var(--p)); line-height: calc(66 * var(--p)); font-weight: 700;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+/* The pill ends the facts line, after the age and the size of its box (the user's call, Dec 30). */
+.pv-tags { display: flex; align-items: center; gap: calc(14 * var(--p)); }
+.pv-badge, .pv-tag {
+  box-sizing: border-box; background: rgb(241, 241, 241); color: rgb(15, 23, 30);
+  font-weight: 700; text-transform: uppercase; white-space: nowrap;
+}
+.pv-badge {
+  height: calc(36 * var(--p)); padding: 0 calc(10 * var(--p)); border-radius: calc(6 * var(--p));
+  font-size: calc(20 * var(--p)); line-height: calc(36 * var(--p));
+}
+.pv-callout { font-size: calc(22 * var(--p)); font-weight: 700; color: rgb(121, 236, 190); }
+.pv-meta {
+  display: flex; align-items: center; gap: calc(28 * var(--p));
+  margin: calc(16 * var(--p)) 0 0; height: calc(36 * var(--p));
+  font-size: calc(24 * var(--p)); line-height: calc(30 * var(--p)); color: rgb(179, 179, 179);
+}
+.pv-meta > * { flex: none; white-space: nowrap; }
+.pv-meta > :empty { display: none; }
+/* The match, in Netflix's green. */
+.pv-match { color: #46d369; font-weight: 700; }
+.pv-genre { color: rgb(241, 241, 241); }
+.pv-age {
+  height: calc(36 * var(--p)); padding: 0 calc(10 * var(--p)); border-radius: calc(6 * var(--p));
+  display: flex; align-items: center;
+  background: rgb(51, 55, 61); color: #fff; font-size: calc(20 * var(--p)); font-weight: 700;
+}
+/* Held back until all of it is here (lib/pvFacts holdFacts). */
+.pv-meta.is-wait, .pv-face-tags.is-wait { visibility: hidden; }
+.pv-meta .is-late { animation: pvTitleIn 200ms linear both; }
+/* It ends at x 847, where the picture top-right is still ~80% black (its fade, prime.css): at its old 885
+   the last words of every line stood on the picture, or on the trailer playing in it. */
+.pv-synopsis {
+  margin: calc(16 * var(--p)) 0 0; width: calc(700 * var(--p));
+  font-size: calc(25 * var(--p)); line-height: calc(36 * var(--p)); color: rgb(240, 240, 240);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.pv-synopsis.is-full { -webkit-line-clamp: 6; }  /* a seventh pushes a six-button menu off the screen */
+
 /* ---- THE TITLE PAGE (TvDetail) ------------------------------------------------------------------
    Netflix's TV title page, from the user's references (Oct 20): one column down the left of a
    full-bleed picture — the wordmark, one line of facts, the episode up next or the tagline, three
@@ -3316,52 +3378,6 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
   font-weight: 600;
   line-height: 1.4;
   color: #ececec;
-}
-/* The match, in Netflix's green — the one colour on the line, by the user's choice (Oct 20). */
-.tv-dm-match { color: #46d369; font-weight: 700; }
-/* THE CERTIFICATE: Netflix's grey box. */
-.tv-det-age {
-  padding: .08em .4em;
-  border-radius: 2px;
-  background: #4d4d4d;
-  color: #f2f2f2;
-  font-weight: 600;
-  letter-spacing: .02em;
-  font-size: .84em;
-  line-height: 1.25;
-  white-space: nowrap;
-  text-shadow: none;
-}
-/* What is new about it, a top-ten place, an award: bold white lines, as Netflix's "Season 2 Coming
-   March 8". */
-.tv-dm-callouts {
-  margin: calc(var(--u) * -.2) 0 calc(var(--u) * .9);
-  font-size: calc(var(--u) * 1.22);
-  font-weight: 700;
-  line-height: 1.35;
-  color: #fff;
-}
-.tv-dm-callouts p { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tv-dm-headline {
-  margin: 0 0 calc(var(--u) * .3);
-  font-size: calc(var(--u) * 1.35);
-  font-weight: 700;
-  line-height: 1.3;
-  color: #fff;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.tv-dm-plot {
-  margin: 0 0 calc(var(--u) * .85);
-  font-size: calc(var(--u) * 1.2);
-  line-height: 1.45;
-  color: #e8e8e8;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 /* Cast, who made it, what kind of thing it is: small and grey, the label a step greyer. */
 .tv-dm-credits {
@@ -6100,14 +6116,15 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
    screen's height, six across with hairline gaps, a list of lines under them. The right is Prime
    Video's (its TV app on an Android TV emulator, Nov 11, in TV pixels at 1920x1080 times --u): a row
    of chips 48 tall, the grid 39 under it, three 384x216 tiles across, 30 apart and rows 36 apart; on
-   a tile, the grid drops so that row's top is at 464 on screen, the title's name and facts take the
-   chips' place, and its picture comes up top-right. The page is one screen tall and never scrolls
+   a tile, the grid drops to make room for the title's block (the Prime page's panel, 251 tall at its
+   fullest) in the chips' place, and its picture comes up top-right. The page is one screen tall and never scrolls
    the document — the column, the chips and the grid each move their own contents.
 
    Sized by the height first and capped by the width, so a narrow window (the dev browser) shrinks
    the tiles rather than pushing the third column off the edge. The whole composition is centred:
    the reference's keyboard sits right of an icon rail this build does not have. The page starts at
-   the top of the screen, under the top bar (as the Prime page does), so the picture can reach it. */
+   the top of the screen, so the picture can reach it, and there is no top bar on it (the user's call,
+   Dec 30): the keyboard and the block start --srch-top down, where the bar was. */
 .tv-shell #explore.tv-srch {
   --u: calc(100vh / 1080);
   --sk-key: clamp(30px, min(6.2vh, 3.5vw), 68px);
@@ -6119,7 +6136,10 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
   --sg-w: min(calc(384 * var(--u)), calc((100vw - var(--page-pad) * 2 - var(--sk-w) - var(--srch-gap) - var(--sg-gap) * 2) / 3));
   /* The grid's top under the chips, and the focus line it drops to — from the right column's top. */
   --sg-top: calc(87 * var(--u));
-  --sg-line: calc(317 * var(--u));
+  --p: min(var(--u), calc(100vw / 1920));
+  /* Its row stands at y 469, where it did under the bar (the user's call, Dec 30). */
+  --sg-line: calc(409 * var(--u));
+  --srch-top: calc(60 * var(--u));
   --sk-ring: clamp(2px, .32vh, 4px);
   position: relative;
   display: flex;
@@ -6128,7 +6148,7 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
   height: 100vh;
   min-height: 0;
   margin-top: calc(var(--tv-topbar-pad) * -1);
-  padding: calc(var(--tv-topbar-pad) + clamp(10px, 2.4vh, 30px)) var(--page-pad) 0;
+  padding: var(--srch-top) var(--page-pad) 0;
   overflow: hidden;
   box-sizing: border-box;
 }
@@ -6304,49 +6324,24 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
 
 /* ---- THE TITLE THE REMOTE IS ON: name and facts in the chips' place, picture top-right ------- */
 .tv-shell #explore .tv-sg-line { position: absolute; top: var(--sg-line); left: 0; width: 0; height: 0; }
+/* Level with the keyboard's top (251 tall at its fullest), and stacked up from its own foot: a wordmark or a pill that is missing, or
+   comes late, moves nothing under it. */
 .tv-shell #explore .tv-sg-info {
   position: absolute;
-  top: 0;
+  bottom: calc(100% - 255 * var(--p));
   left: 0;
   right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  /* Two take turns, moved as the Prime page's panels are (TvSearch's infoTo). */
   opacity: 0;
+  will-change: opacity, transform;
   pointer-events: none;
-  transition: opacity .2s linear;
 }
-.tv-shell #explore.is-info .tv-sg-info { opacity: 1; }
-.tv-shell #explore .tv-sg-title {
-  margin: 0;
-  max-width: calc(900 * var(--u));
-  font-size: calc(46 * var(--u));
-  font-weight: 700;
-  line-height: calc(56 * var(--u));
-  color: #fff;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.tv-shell #explore .tv-sg-facts {
-  display: flex;
-  align-items: center;
-  gap: calc(24 * var(--u));
-  height: calc(36 * var(--u));
-  margin: calc(14 * var(--u)) 0 0;
-  font-size: calc(24 * var(--u));
-  color: rgb(179, 179, 179);
-}
-.tv-shell #explore .tv-sg-facts > :empty { display: none; }
-.tv-shell #explore .tv-sg-genre { color: rgb(241, 241, 241); }
-.tv-shell #explore .tv-sg-age {
-  display: flex;
-  align-items: center;
-  height: calc(36 * var(--u));
-  padding: 0 calc(10 * var(--u));
-  border-radius: calc(6 * var(--u));
-  background: rgb(51, 55, 61);
-  color: #fff;
-  font-size: calc(20 * var(--u));
-  font-weight: 700;
-}
+/* The user's call (Dec 30): 650 was too narrow, 798 too wide, and six lines, which fit, too much. Always
+   three tall, so a shorter plot leaves the name and the facts where they are. */
+.tv-shell #explore .tv-sg-info .pv-synopsis { width: calc(720 * var(--p)); height: calc(108 * var(--p)); }
 /* The picture: 800x450 in the screen's top-right corner, its left and bottom edges darkened into the
    black (as the Prime page's are, .pv-art-fade). Dimmed at every move; back once the remote rests. */
 .tv-shell #explore .tv-sg-art {
@@ -6372,7 +6367,8 @@ body.tv-bar-off .tv-shell .tv-topnav { display: none; }
   position: absolute;
   inset: 0;
   background:
-    linear-gradient(90deg, #000 0%, rgba(0, 0, 0, .9) 8%, rgba(0, 0, 0, .5) 18%, rgba(0, 0, 0, .1) 30%, rgba(0, 0, 0, 0) 40%),
+    /* The plot runs over its first quarter (to 24%): dark that far, then gone. */
+    linear-gradient(90deg, #000 0%, rgba(0, 0, 0, .9) 10%, rgba(0, 0, 0, .55) 24%, rgba(0, 0, 0, .15) 37%, rgba(0, 0, 0, 0) 47%),
     linear-gradient(0deg, #000 0%, rgba(0, 0, 0, .9) 8%, rgba(0, 0, 0, .5) 18%, rgba(0, 0, 0, .1) 30%, rgba(0, 0, 0, 0) 40%);
 }
 

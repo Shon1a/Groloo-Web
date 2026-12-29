@@ -4,6 +4,7 @@ import { aheadReady } from '../../lib/aheadPics';
 import { imgW } from '../../lib/img';
 import type { Episode, MediaItem } from '../../lib/types';
 import { STILL_RENDITION, WATCHED, runtimeText, stillReady } from './deckGeometry';
+import { usePlayer } from '../../stores/player';
 import { ARROWS, HELD_STEP_MS, hideMark, moveMark, offsetIn, scrollTo } from './tvGlide';
 
 /* ============================================================================
@@ -224,6 +225,11 @@ export default function TvTitlePage({ head, sections, current, onSection, headin
     const ae = document.activeElement as HTMLElement | null;
     const root = rootRef.current;
     if (!root) return;
+    /* NOR FROM WHAT IS OVER THIS PAGE. An episode plays over it, and each save of the film's place renders
+     * this page again: every few seconds it pulled the remote out of the player's controls, which then
+     * looked frozen with nothing selected. The sign-in and report sheets the same. */
+    const film = usePlayer.getState();
+    if ((film.source && !film.parked) || document.querySelector('.auth-overlay.open')) return;
     const inside = !!ae && root.contains(ae);
     if (wantRight.current) {
       const cell = entryCell();

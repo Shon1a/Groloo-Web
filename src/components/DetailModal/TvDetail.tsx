@@ -8,14 +8,15 @@ import { epLabel } from '../../lib/utils';
 import { langName, sourceNote, type AddonStream } from '../../lib/addonClient';
 import { pickWatchServices } from '../../lib/watchProviders';
 import { registerBackHandler } from '../../lib/tvKeys';
-import type { Episode, MetaDetail, SeasonEpisodes } from '../../lib/types';
+import type { Episode, MediaItem, MetaDetail, SeasonEpisodes } from '../../lib/types';
 import { seasonQuery, useImdbVideos, useSeason, useWarmDetail, type ImdbTrailer } from '../../lib/queries';
 import { currentEp } from '../../lib/episodeNumbering';
-import { useModal, type ModalTarget } from '../../stores/modal';
+import { useModal, type ModalTarget, type PvHead } from '../../stores/modal';
+import { ageOf, badgeOf, FACTS_WAIT, known, matchOf, runOf } from '../../lib/pvFacts';
+import { stopBackdropTrailer } from '../../lib/backdropTrailer';
 import { useHistory, type Progress } from '../../stores/history';
 import { usePlayer } from '../../stores/player';
 import { useRatings, type Thumb } from '../../stores/ratings';
-import { useGlanceReady, useSettledGlance } from '../glance/useGlance';
 import { STILL_RENDITION, WATCHED, deckOpensOn, dur, firstSeasonOf, seasonsOf } from './deckGeometry';
 import ThumbIcon from './ThumbIcon';
 import TvTrailerBox from './TvTrailerBox';
@@ -60,8 +61,8 @@ import { ARROWS, HELD_STEP_MS, hideMark, moveMark, offsetIn } from './tvGlide';
 const BACKDROP_RENDITION = 'w1280';
 /** Longest the loading veil waits on the backdrop's decode before opening without it. */
 const ART_WAIT_MAX = 2500;
-/** Longest the callouts (and so the copy, which arrives with them) wait on their sources. */
-const GLANCE_WAIT_MS = 1600;
+/** The wordmark's rendition, the Prime page's panel's. */
+const LOGO_W = 'w300';
 
 export interface TvDetailProps {
   target: ModalTarget;
@@ -240,8 +241,8 @@ export default function TvDetail(p: TvDetailProps) {
   const shown = ready && (artReady || !backdropUrl);
 
   const [logoShown, setLogoShown] = useState(() => !!titleLogo && retainedReady(rasterLogo(titleLogo, 'original')));
-  const logo = (big: boolean) => (
-    <h2 id={big ? 'mTitle' : undefined} className={`tv-det-title${titleLogo ? ' has-logo' : ''}${big ? '' : ' is-small'}`}>
+  const logo = (
+    <h2 className={`tv-det-title is-small${titleLogo ? ' has-logo' : ''}`}>
       {/* The wordmark fades in like every other picture here; `complete` is checked for the cached
           case, where `load` can fire before the handler is attached. */}
       {titleLogo
@@ -259,47 +260,47 @@ export default function TvDetail(p: TvDetailProps) {
     </h2>
   );
 
-  /* ---- THE FACTS: ONE LINE, AS NETFLIX SETS IT ----------------------------------------------------
-   *   84% Match   2020   [12]   2 Seasons        (a film: its runtime where the seasons are)
-   * Spaced, not ruled. The match is the public score as a percentage, in Netflix's green: the user's
-   * call (Oct 20), there being no personal match to show. The certificate is a CHIP — the board's own
-   * string, printed as issued ("12" is German, "PG-13" American; rewriting either into the other's
-   * shape would invent a rating) — which is why the line is nodes rather than a joined string. */
   const seasonsText = isSeries && meta?.seasons
     ? (meta.seasons === 1 ? t('modal.season_one') : t('modal.seasons_count', { n: meta.seasons }))
     : '';
-  const match = typeof rating === 'number' && rating > 0 ? Math.round(Math.min(10, rating) * 10) : 0;
-  const facts: ReactNode[] = [
-    match ? <span key="match" className="tv-dm-match">{t('tv.match', { n: match })}</span> : '',
-    year ? String(year) : '',
-    meta?.certification ? <span key="cert" className="tv-det-age">{meta.certification}</span> : '',
-    seasonsText,
-    !isSeries ? meta?.runtime || '' : '',
-  ].filter(Boolean);
+  /* The pages' line of facts, spaced, not ruled. */
   const factsLine = (list: ReactNode[]) => (list.length > 0 && (
     <div className="tv-dm-facts">{list.map((b, i) => <span key={i}>{b}</span>)}</div>
   ));
-  /* Info at a glance — a new season, a top-ten place, an award — as Netflix prints it under the facts:
-   * a line of bold text ("Season 2 Coming March 8"), no chip and no icon. */
-  const glance = { item: { id: target.id, type: target.type, year, rating, genre: target.genre }, meta, awards: true };
-  const callouts = useSettledGlance(glance, `${target.type}:${target.id}`, { waitForMeta: true, maxWaitMs: GLANCE_WAIT_MS }).slice(0, 2);
-  /* THE COPY ARRIVES ONCE, WITH ITS CALLOUTS. The column comes in a line at a time (tv.css `.tv-dm.is-in`),
-   * and a callout settling after that would be a line pushed in under the cascade, shoving everything
-   * below it down. So the column waits for the callouts' sources (awards — usually already asked for by
-   * the row's dwell), or for the same wait the callouts themselves give up at; the picture does not. */
-  const glanceReady = useGlanceReady(glance, true);
-  const [glanceLate, setGlanceLate] = useState(false);
-  useEffect(() => {
-    const id = window.setTimeout(() => setGlanceLate(true), GLANCE_WAIT_MS);
-    return () => window.clearTimeout(id);
-  }, []);
-  /* Opened from the Prime page (routes/PrimeTest), the column starts with that page's title panel as it
-   * stood — its wordmark, tags, facts and synopsis, in its own markup and sizes (prime.css) — in place
-   * of this screen's head: no match, no callouts, no tagline, so nothing to wait for. */
-  const pv = target.pv;
-  const copyIn = shown && (!!pv || glanceReady || glanceLate);
+
+  /* ---- THE HEAD: ONE DESIGN, WHEREVER THE TITLE WAS OPENED FROM ------------------------------------
+   * The Prime page's title panel (routes/PrimeTest): wordmark, pill, one line of facts, the synopsis, in its
+   * own markup and sizes (`.pv-head`). Opened from that page, the column starts with the panel as it stood
+   * (`target.pv`) and takes over from it in one frame. From anywhere else — More Like This, post-play, search,
+   * the screensaver, a link — the same block is written from the title's detail. (Those used to get a design
+   * of their own, the one before it.)
+   * The match is the public score as a percentage: the user's call (Oct 20), there being no personal one. */
+  const panel = target.pv;
+  const item: MediaItem = { id: target.id, type: isSeries ? 'tv' : 'movie', released: meta?.released };
+  const matchText = matchOf(t, rating);
+  const pv: PvHead = panel ?? {
+    logo: titleLogo ? imgW(titleLogo, LOGO_W) : '',
+    name: title,
+    badge: badgeOf(item, meta),
+    callout: '',
+    facts: [
+      { key: 'match', text: matchText },
+      { key: 'genre', text: known(genreChips[0]) },
+      { key: 'year', text: known(year) },
+      { key: 'run', text: runOf(item, meta) },
+      { key: 'age', text: ageOf(item, meta) },
+    ],
+    synopsis: plot,
+  };
+  /* A wordmark that will not load: the name, as for a title that has none. */
+  const [noLogo, setNoLogo] = useState(false);
   /* Facts the panel did not have yet fade in when they come, as they would have there. */
-  const pvFirst = useRef(pv?.facts.map((f) => f.text));
+  const pvFirst = useRef(panel?.facts.map((f) => f.text));
+  /* But a line the panel was still holding back, or one written from the detail, comes whole with it. */
+  const [factsDue, setFactsDue] = useState(false);
+  useEffect(() => { const id = window.setTimeout(() => setFactsDue(true), FACTS_WAIT); return () => window.clearTimeout(id); }, []);
+  const factsHeld = !factsDue && !meta && (!panel || !!panel.wait);
+  const pvHeld = useRef(factsHeld);
 
   /* ---- THE CREDITS: Netflix's three small lines — the cast, who made it, what kind of thing it is. */
   const castLine = (meta?.cast ?? []).slice(0, 3).map((c) => c.name).filter(Boolean).join(', ');
@@ -322,26 +323,14 @@ export default function TvDetail(p: TvDetailProps) {
   const resuming = isSeries ? !!upNext && upNext.pct >= 1 : filmResume;
   const canPlay = !isSeries || !!upNext;
 
-  /* The up-next episode's own name and synopsis take the show's place, as Netflix does once you have
-   * started — but only if its season is already in hand when the screen opens (the rest warm-up reads
-   * it). Decided once: a season arriving a beat later must not rewrite the copy under the viewer. */
-  const upSeason = useSeason(meta?.id, isSeries && upNext?.known && !meta?.addonEpisodes ? upNext.season : undefined, meta?.imdb);
-  const upEps = episodesOf(meta, upNext?.known ? upNext.season : undefined, upSeason.data?.episodes);
-  const upEpisode = upNext ? upEps.find((e) => e.episode === upNext.ep) : undefined;
-  const epMode = useRef<boolean | null>(null);
-  if (shown && epMode.current === null) epMode.current = !!upEpisode;
-  const showEp = !!epMode.current && !!upEpisode;
-  const headline = showEp
-    ? `${epLabel(upNext!.season, upNext!.ep)} · ${upEpisode!.name || t('modal.episode_n', { n: upNext!.ep })}`
-    : (meta?.tagline?.trim() || '');
-  const synopsis = showEp && upEpisode!.overview ? upEpisode!.overview : plot;
-
   const [playBusy, setPlayBusy] = useState(false);
   const [busyEp, setBusyEp] = useState<string | null>(null);
 
   /* ---- THE PAGES: a stack, so Back walks out the way the remote walked in ----------------------- */
   const [stack, setStack] = useState<View[]>(['main']);
   const view = stack[stack.length - 1];
+  /* A page covers the picture, and a trailer playing on in it (routes/PrimeTest) would be only heard. */
+  useEffect(() => { if (view !== 'main') stopBackdropTrailer(); }, [view]);
   const [browseSec, setBrowseSec] = useState('');
   /** The menu item a page was opened from — where the remote lands when Back returns to the menu. */
   const returnTo = useRef('play');
@@ -599,36 +588,29 @@ export default function TvDetail(p: TvDetailProps) {
   };
 
   const mainView = (
-    <div key={parkRun} className={`tv-det-grid tv-dm${copyIn ? ' is-in' : ''}${pv ? ' is-pv' : ''}`}>
+    <div key={parkRun} className={`tv-det-grid tv-dm${shown ? ' is-in' : ''} is-pv`}>
       <div className="tv-dm-col">
-        {pv ? (
-          <div className="pv-head">
-            <h2 id="mTitle">
-              {pv.logo ? <img className="pv-logo" src={pv.logo} alt={pv.name} decoding="sync" /> : <span className="pv-title">{pv.name}</span>}
-            </h2>
+        <div className="pv-head">
+          <h2 id="mTitle">
+            {pv.logo && !noLogo
+              ? <img className="pv-logo" src={pv.logo} alt={pv.name} decoding={panel ? 'sync' : 'async'} onError={() => setNoLogo(true)} />
+              : <span className="pv-title">{pv.name}</span>}
+          </h2>
+          <p className={`pv-meta${factsHeld ? ' is-wait' : ''}`}>
+            {pv.facts.map((f, i) => {
+              const text = f.text || (f.key === 'match' ? matchText : '');
+              return <span key={f.key} className={`pv-${f.key}${panel && !pvHeld.current && text && !pvFirst.current?.[i] ? ' is-late' : ''}`}>{text}</span>;
+            })}
             {(pv.badge || pv.callout) && (
-              <p className="pv-tags">
+              <span className="pv-tags">
                 {pv.badge && <span className="pv-badge">{pv.badge}</span>}
                 {pv.callout && <span className="pv-callout">{pv.callout}</span>}
-              </p>
+              </span>
             )}
-            <p className="pv-meta">
-              {pv.facts.map((f, i) => (
-                <span key={f.key} className={`pv-${f.key}${f.text && !pvFirst.current?.[i] ? ' is-late' : ''}`}>{f.text}</span>
-              ))}
-            </p>
-            {/* The whole synopsis, as the panel opens to it before handing over. */}
-            {pv.synopsis && <p className="pv-synopsis is-full">{pv.synopsis}</p>}
-          </div>
-        ) : (
-          <>
-            {logo(true)}
-            {factsLine(facts)}
-            {callouts.length > 0 && <div className="tv-dm-callouts">{callouts.map((c) => <p key={c.kind}>{c.text}</p>)}</div>}
-            {headline && <p className="tv-dm-headline">{headline}</p>}
-            {synopsis && <p className="tv-dm-plot">{synopsis}</p>}
-          </>
-        )}
+          </p>
+          {/* The whole synopsis, as the panel opens to it before handing over. */}
+          {pv.synopsis && <p className="pv-synopsis is-full">{pv.synopsis}</p>}
+        </div>
         {(castLine || makerLine || genresLine) && (
           <div className="tv-dm-credits">
             {castLine && <p><span>{t('tv.cast')}:</span> {castLine}</p>}
@@ -676,7 +658,7 @@ export default function TvDetail(p: TvDetailProps) {
   };
   const pageHead = (sub?: string) => (
     <>
-      {logo(false)}
+      {logo}
       {factsLine([year ? String(year) : '', seasonsText, !isSeries ? meta?.runtime || '' : ''].filter(Boolean))}
       {sub && <p className="tv-tp-headsub">{sub}</p>}
     </>
@@ -830,7 +812,7 @@ export default function TvDetail(p: TvDetailProps) {
 
   return (
     <div
-      className={`overlay open tv-det${noIn ? ' no-in' : ''}`}
+      className={`overlay open tv-det${noIn ? ' no-in' : ''}${panel ? ' from-panel' : ''}`}
       data-parked={parked ? '' : undefined}
       id="overlay"
       role="dialog"
@@ -840,7 +822,7 @@ export default function TvDetail(p: TvDetailProps) {
     >
       {/* Mounted invisible behind the veil and revealed with it, so its arrival is the screen's
           arrival rather than an event of its own. The box carries the picture's edge fade too (tv.css). */}
-      <div className={`tv-det-art${artReady ? ' rdy' : ''}${pv ? ' is-pv' : ''}`} aria-hidden="true">
+      <div className={`tv-det-art${artReady ? ' rdy' : ''}`} aria-hidden="true">
         {backdropUrl && <img src={backdropUrl} alt="" decoding="async" />}
       </div>
       <div className={`tv-det-scrim${view === 'main' ? '' : ' is-page'}`} aria-hidden="true" />
