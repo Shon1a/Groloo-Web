@@ -291,6 +291,12 @@ export default function DetailModal() {
   const target = storeTarget ? deferredTarget : null;
   /** The press painted the loading veil while the screen was still rendering (see `if (!target)`). */
   const veiled = useRef(false);
+  /* The title this one took the place of, if any (More Like This, post-play): the screen is already up, so the
+   * new one takes over from it as it does from the veil. Fading in from nothing showed the page under both. */
+  const lastShown = useRef('');
+  const shownId = target ? `${target.type}:${target.id}` : '';
+  const swapped = !!lastShown.current && lastShown.current !== shownId;
+  useEffect(() => { lastShown.current = shownId; }, [shownId]);
   // The icons play once as a title opens here, never again on a click (useIntro).
   const intro = useIntro(target?.id);
   const open = useModal((s) => s.open);
@@ -648,7 +654,7 @@ export default function DetailModal() {
     veiled.current = IS_TV && !!storeTarget;
     if (veiled.current) {
       return (
-        <div className="overlay open tv-det" id="overlay" role="dialog" aria-modal="true" aria-hidden="false">
+        <div className={`overlay open tv-det${storeTarget?.pv ? ' from-panel' : ''}`} id="overlay" role="dialog" aria-modal="true" aria-hidden="false">
           <div className="tv-det-art" aria-hidden="true" />
           <div className="tv-det-scrim" aria-hidden="true" />
           <div className="m-load-veil" role="status" aria-busy="true" aria-label={t('modal.loading_synopsis')}>
@@ -717,9 +723,9 @@ export default function DetailModal() {
    * — and because the two rebuilding it separately is precisely how the subtitles path came
    * to be limited to IMDb titles while the streams path was not. Undefined when there is no
    * id at all: an add-on cannot answer `subtitles/movie/undefined.json`. */
-  const subsQueryFor = (ep: Ep | null) => {
+  const subsQueryFor = (ep: Ep | null, file?: AddonStream['file']) => {
     const videoId = videoIdFor(ep);
-    return videoId ? { videoId, type: (isTv ? 'series' : 'movie') as 'movie' | 'series' } : undefined;
+    return videoId ? { videoId, type: (isTv ? 'series' : 'movie') as 'movie' | 'series', file } : undefined;
   };
   // series context for the in-player episodes panel (only for a series episode)
   const seriesFor = (ep: Ep | null) => (ep && meta?.seasonList?.length
@@ -766,7 +772,7 @@ export default function DetailModal() {
       notWebReady: s.notWebReady,
       title, logo: titleLogo, lang: chosen, langs: s.langs,
       subtitle: ep ? epLabel(ep.season, ep.ep) : undefined,
-      media: buildMediaFor(ep, chosen), subtitles: subsOf(s), subsQuery: subsQueryFor(ep),
+      media: buildMediaFor(ep, chosen), subtitles: subsOf(s), subsQuery: subsQueryFor(ep, s.file),
       next: nxt ? () => { void playEpisode(nxt.season, nxt.ep); } : undefined,
       prefetchNext: nxt ? () => prefetchEp(nxt) : undefined,
       series: seriesFor(ep),
@@ -811,11 +817,24 @@ export default function DetailModal() {
     const id = videoIdFor(e);
     if (id) prefetchAddonStreams(id, 'series');
   };
+  /* WHETHER A START STILL WAITING ON THE ADD-ONS IS STILL WANTED. They can take ten seconds, and a viewer who
+   * pressed Back meanwhile — out of the title, or out of the player that was moving on to its next episode —
+   * had the film come up anyway, over whatever they had gone to. */
+  const startWatch = () => {
+    const before = usePlayer.getState();
+    const inPlayer = !!before.source && !before.parked;
+    return () => {
+      const now = usePlayer.getState();
+      if (inPlayer) return !!now.source && !now.parked;
+      return String(useModal.getState().target?.id ?? '') === String(target.id);
+    };
+  };
   /* `quiet`: the TV title screen's Play asks this too, and an empty list must NOT start the demo
    * reel there — a viewer who pressed Play is shown the sources instead (it resolves false). The
    * player's own callers keep the reel, so auto-next never stops on a black screen. */
   const playEpisode = async (season: number, ep: number, quiet = false): Promise<boolean> => {
     const videoId = videoIdFor({ season, ep }); if (!videoId) return false;
+    const wanted = startWatch();
     setPickedEp({ season, ep });
     const prev = lastPick.current && lastPick.current.id === String(target?.id ?? '') ? lastPick.current : null;
     /* THE SAME RELEASE STARTS THE MOMENT ITS ADD-ON ANSWERS. The full ranking below has to wait
@@ -828,7 +847,7 @@ export default function DetailModal() {
     let started = false;
     const early = (partial: AddonStream[]) => {
       latest = partial;
-      if (started || !prev || (!prev.binge && !prev.infoHash)) return;
+      if (started || !wanted() || !prev || (!prev.binge && !prev.infoHash)) return;
       const hit = partial.find((s) => sameRelease(s, prev) && startable(s) && audible(s) && canDeliver(s, prev.lang));
       if (!hit) return;
       started = true;
@@ -836,7 +855,7 @@ export default function DetailModal() {
     };
     const list = await sharedAddonStreams(videoId, 'series', early);
     latest = list;
-    if (started) return true;
+    if (started || !wanted()) return true;
     const langs = langTabs(list);
     /* The language that was actually playing wins, then the tab, then whatever the episode has.
      * `langs.includes` is the guard that keeps this a preference: a dub that stops after episode
@@ -855,7 +874,9 @@ export default function DetailModal() {
   const playNowTv = async (ep: Ep | null): Promise<boolean> => {
     if (ep) return playEpisode(ep.season, ep.ep, true);
     const videoId = videoIdFor(null); if (!videoId) return false;
+    const wanted = startWatch();
     const list = await sharedAddonStreams(videoId, addonType || 'movie');
+    if (!wanted()) return true;
     const langs = langTabs(list);
     const want = langs.includes(lang) ? lang : langs[0];
     const best = bestFor(list.filter((s) => !want || s.langs.includes(want)), want) ?? bestFor(list, '');
@@ -935,7 +956,7 @@ export default function DetailModal() {
         /* A FRESH SCREEN PER TITLE: More Like This opens another title in place, and everything
            the screen holds (the backdrop's ready flag, the page it is on, the trailer box) belongs to one. */
         key={`${target.type}:${target.id}`}
-        target={target} meta={meta} ready={ready} isSeries={isTv} veiled={veiled.current}
+        target={target} meta={meta} ready={ready} isSeries={isTv} veiled={veiled.current || swapped}
         title={title} titleLogo={titleLogo} rating={rating} year={year}
         genreChips={genreChips} plot={plot}
         onPlayNow={playNowTv}

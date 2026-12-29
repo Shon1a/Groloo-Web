@@ -27,7 +27,9 @@ function srtToVtt(srt: string): string {
 
 interface DecompressionStreamCtor { new (format: string): ReadableWritablePair<Uint8Array, Uint8Array> }
 
-export async function toVttBlobUrl(srcUrl: string): Promise<string | null> {
+export const vttBlobUrl = (vtt: string) => URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+
+export async function fetchVtt(srcUrl: string): Promise<string | null> {
   try {
     const r = await fetch(srcUrl);
     if (!r.ok) return null;
@@ -40,8 +42,7 @@ export async function toVttBlobUrl(srcUrl: string): Promise<string | null> {
         buf = new Uint8Array(await new Response(stream).arrayBuffer());
       } catch { /* not actually gzip — use as-is */ }
     }
-    const vtt = srtToVtt(new TextDecoder('utf-8').decode(buf));
-    return URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' }));
+    return srtToVtt(new TextDecoder('utf-8').decode(buf));
   } catch { return null; }
 }
 

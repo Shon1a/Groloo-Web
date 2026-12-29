@@ -69,6 +69,10 @@ import type { MediaItem } from './types';
  *                   rendering it as one is the whole of the support it needs. */
 export type StreamKind = 'hls' | 'url' | 'torrent' | 'youtube' | 'external';
 
+/** A video file as the add-on protocol names it to a subtitle add-on, which can then answer with
+ *  subtitles made for that very file. */
+export interface SubsFile { videoHash?: string; videoSize?: number; filename?: string }
+
 export interface AddonStream {
   source: string;
   label: string;
@@ -100,6 +104,8 @@ export interface AddonStream {
    *  directly whatever the container looks like. Routed through the streaming server
    *  unconditionally rather than probed, which is what Stremio does with it. */
   notWebReady?: boolean;
+  /** What the add-on says of the FILE itself, for the subtitle add-ons (collectAddonSubtitles). */
+  file?: SubsFile;
   /** `behaviorHints.bingeGroup` — the add-on's own name for a RELEASE ("torrentio|1080p|NTb"),
    *  the same on every episode it serves from that release. Stremio's protocol for exactly
    *  one question: which of the next episode's streams is more of what was just watched. */
@@ -600,7 +606,7 @@ interface RawStream {
   ytId?: string; infoHash?: string; fileIdx?: number; externalUrl?: string;
   /** trackers/DHT hints for a torrent, as `["tracker:udp://…", "dht:<hash>"]` */
   sources?: string[];
-  behaviorHints?: { streamType?: string; lang?: string; notWebReady?: boolean; videoSize?: number; bingeGroup?: string };
+  behaviorHints?: { streamType?: string; lang?: string; notWebReady?: boolean; videoSize?: number; bingeGroup?: string; videoHash?: string; filename?: string };
   subtitles?: Array<{ url?: string; lang?: string }>;
 }
 
@@ -721,6 +727,8 @@ export async function collectAddonStreams(
         const out = m && !s.behaviorHints?.lang ? classifyStreamLangs(m) : m;
         // Beside the pinned mapper, like the language pass: the release this stream belongs to.
         if (out && typeof s.behaviorHints?.bingeGroup === 'string' && s.behaviorHints.bingeGroup) out.bingeGroup = s.behaviorHints.bingeGroup;
+        const { videoHash, videoSize, filename } = s.behaviorHints ?? {};
+        if (out && (videoHash || videoSize || filename)) out.file = { videoHash, videoSize, filename };
         return out;
       }).filter(Boolean) as AddonStream[];
     } catch { slots[i] = []; }
@@ -901,15 +909,22 @@ interface RawSubtitle { url?: string; lang?: string; id?: string }
  *  (`manifest_has_resource`) and where they are asked (`addon_base_url` +
  *  `addon_resource_path`) are the core's. One add-on that is slow, down, or serving
  *  something that is not JSON costs only itself. */
-export async function collectAddonSubtitles(videoId: string, type: 'movie' | 'series'): Promise<AddonSubtitle[]> {
+export async function collectAddonSubtitles(videoId: string, type: 'movie' | 'series', file?: SubsFile): Promise<AddonSubtitle[]> {
   if (!(await loadCore())) return [];
   const addons = eligible('subtitles', type, videoId);
   if (!addons.length) return [];
   const path = resourcePath('subtitles', type, videoId);
+  // The protocol's extra arguments: …/tt123/videoHash=…&filename=….json
+  const extra = Object.entries(file ?? {}).filter(([, v]) => v).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&');
+  const ask = async (base: string) => {
+    if (!extra) return fetchAddonText(base, path);
+    // An add-on that is only files on a server has none under that name: asked plainly then.
+    try { return await fetchAddonText(base, path.replace(/\.json$/, `/${extra}.json`)); } catch { return fetchAddonText(base, path); }
+  };
   const per = await Promise.all(addons.map(async (a) => {
     const name = a.manifest?.name || 'Add-on';
     try {
-      const data = JSON.parse(await fetchAddonText(addonBaseUrl(a.url), path)) as { subtitles?: RawSubtitle[] };
+      const data = JSON.parse(await ask(addonBaseUrl(a.url))) as { subtitles?: RawSubtitle[] };
       const seen = new Set<string>();
       const out: AddonSubtitle[] = [];
       for (const s of data.subtitles || []) {

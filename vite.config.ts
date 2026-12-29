@@ -343,7 +343,7 @@ export default defineConfig(({ mode }) => ({
          * cache, and the offline story there is a nicety rather than the difference between an app
          * that starts and one that does not. */
         globIgnores: [
-          '**/demo.mp4', '**/og-image.jpg', '**/hls.min.js', '**/assets/heart/**', '**/ffmpeg/**',
+          '**/demo.mp4', '**/og-image.jpg', '**/hls.min.js', '**/assets/heart/**', '**/ffmpeg/**', '**/sync/**',
           ...(mode === 'tv' ? [
             '**/build/VideoPlayer-*.js',
             '**/build/Settings-*.js',

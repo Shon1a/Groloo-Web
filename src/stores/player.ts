@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { SeasonInfo } from '../lib/types';
-import type { AddonStream } from '../lib/addonClient';
+import type { AddonStream, SubsFile } from '../lib/addonClient';
 
 /* What the video player is currently playing. null → closed. A source can be an
  * HLS manifest (.m3u8) or a progressive file (mp4/mkv/webm); the player probes
@@ -74,7 +74,7 @@ export interface PlaySource {
    * the player, because `media.id` is a TMDB id and add-ons are asked in IMDb terms —
    * re-deriving it downstream would mean a second id-resolution path with its own bugs.
    * Absent → the player shows only the stream's embedded tracks, as it always did. */
-  subsQuery?: { videoId: string; type: 'movie' | 'series' };
+  subsQuery?: { videoId: string; type: 'movie' | 'series'; file?: SubsFile };
   media?: PlayMedia;      // for history + resume
   next?: () => void;      // play the next episode (series) — used by auto-play-next + the Next button
   /* Ask for the next episode's sources now, while this one plays, so Next Episode has them in

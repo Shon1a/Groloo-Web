@@ -6,9 +6,11 @@ import { useHistory } from '../../stores/history';
 import { useSettings } from '../../stores/settings';
 import { useT } from '../../i18n/i18n';
 import { loadHls, isHlsUrl, type HlsInstance } from '../../lib/hls';
-import { toVttBlobUrl, cueLook, subPickKey, loadSubPick, saveSubPick, autoSubIndex, bareSubLabel, type SubPick } from '../../lib/subtitles';
+import { fetchVtt, vttBlobUrl, cueLook, subPickKey, loadSubPick, saveSubPick, autoSubIndex, bareSubLabel, type SubPick } from '../../lib/subtitles';
 import { isDecodingSilently, SILENT_AFTER } from '../../lib/codecs';
 import { resolvePlayback } from '../../lib/streamingServer';
+import { loadTiming, retime, saveTiming, syncSubs, timingKey, type SyncResult } from '../../lib/subSync';
+import type { SubTiming } from '../../lib/subMatch';
 import { playDemuxed, probeUrl, type DemuxHandle } from '../../lib/browserDemux';
 import { playWithWasmAudio, needsWasmDecoder, type WasmAudioHandle } from '../../lib/wasmAudio';
 import { langName, normalizeSubLang, collectAddonSubtitles, canStartHere, type AddonStream } from '../../lib/addonClient';
@@ -351,9 +353,13 @@ interface Level { i: number; height?: number }
 
 /* A subtitle track the user COULD pick, not one that has been fetched. `url` is the
  * add-on's own (SRT, often gzipped, frequently on a host with no CORS); it becomes
- * playable only after `toVttBlobUrl`. `source` is the add-on's name, shown as the row's
+ * playable only after `fetchVtt`. `source` is the add-on's name, shown as the row's
  * second line so two identical "English" rows are still telling the user something. */
 interface SubCandidate { lang: string; label: string; url: string; source?: string }
+
+const IN_TIME: SubTiming = { offset: 0, rate: 1 };
+/** The subtitle box's timing page (`boxLevel`; the others are languages), and one press of its buttons. */
+const TIMING = '@timing', TIMING_STEP = 0.25;
 
 /* A <track> TAKEN OUT WHILE IT IS SHOWING LEAVES ITS LINE ON THE PICTURE. Chrome does not repaint the
  * cue display when the element is removed, so the old line stays under the new one — one more per
@@ -408,7 +414,7 @@ export default function VideoPlayer() {
   const audioPrefDone = useRef(false); // audio-language preference applied once per source
   const subPicked = useRef(false);     // the USER chose a subtitle → stop applying the preference
   const subMemo = useRef<SubPick | null>(null); // what the viewer last picked for this TITLE (lib/subtitles)
-  const vttCache = useRef(new Map<string, string>()); // add-on subtitle url → converted blob: url
+  const vttCache = useRef(new Map<string, string>()); // add-on subtitle url → its text, as VTT
   const demuxRef = useRef<DemuxHandle | null>(null); // in-page demuxer, when one is driving playback
   const wasmRef = useRef<WasmAudioHandle | null>(null); // in-page Dolby/DTS decoder, likewise
 
@@ -445,6 +451,11 @@ export default function VideoPlayer() {
   const [subBad, setSubBad] = useState<Set<string>>(() => new Set()); // auto-picked urls that would not load
   // the one track currently converted to VTT and mounted as a <track>; null = none showing
   const [vtt, setVtt] = useState<{ lang: string; label: string; url: string } | null>(null);
+  // the shown file as it came, and how it is moved to fit this copy of the film (see SUBTITLE TIMING)
+  const [subText, setSubText] = useState<{ sub: SubCandidate; text: string } | null>(null);
+  const [timing, setTiming] = useState<SubTiming>(IN_TIME);
+  const [syncState, setSyncState] = useState<'' | 'busy' | SyncResult['kind']>('');
+  const syncRun = useRef<AbortController | null>(null);
   const [epPanelOpen, setEpPanelOpen] = useState(false);
   /* TWO STATES FOR ONE SHELF, because a CSS transition needs both ends of it to exist.
    *
@@ -513,6 +524,7 @@ export default function VideoPlayer() {
   const tvWantFocus = useRef<'bar' | 'scrubber' | 'gear' | 'subs' | 'audio' | 'episodes'>('bar'); // where the bar should re-seed focus
   // The icon the remote last stood on in the row, so Up from the scrubber goes back to it.
   const rowLast = useRef('');
+  const heldRef = useRef(false);                         // the controls are held back, black (`held`, below)
   const railFrom = useRef<'bar' | 'button'>('button'); // which door opened the episode rail
   /* Something is open ON TOP of the control bar and is being read. The auto-hide consults this
    * rather than the three states directly, because it fires from a timer closed over on mount and
@@ -852,6 +864,7 @@ export default function VideoPlayer() {
      * the failure. Dropping it in the same pass as the list is what closes that frame. */
     retireTrack(videoRef.current);
     setVtt(null);
+    setSubText(null);
     setSubFailed(false);
     setSubBad(new Set());
     subPicked.current = false;
@@ -863,7 +876,7 @@ export default function VideoPlayer() {
     if (!q) { setSubsLoading(false); return; }
     let alive = true;
     setSubsLoading(true);
-    collectAddonSubtitles(q.videoId, q.type)
+    collectAddonSubtitles(q.videoId, q.type, q.file)
       .then((list) => { if (alive && list.length) setSubs([...embedded, ...list]); })
       .catch(() => { /* the fan-out already swallows per-add-on failures */ })
       .finally(() => { if (alive) setSubsLoading(false); });
@@ -895,35 +908,89 @@ export default function VideoPlayer() {
    * lazy fetch is the only workable shape here. Only the chosen track is ever fetched.
    *
    * The cache is what keeps switching back and forth cheap, and it is keyed by the ADD-ON's
-   * url (the stable identity) rather than the blob's. Every blob it holds is revoked when
-   * the source changes — a blob: URL is a document-lifetime leak otherwise, and a
+   * url (the stable identity). What it holds is the text: the mounted blob is made from it
+   * below, and revoked with it — a blob: URL is a document-lifetime leak otherwise, and a
    * binge-watch is a hundred episodes in one document. */
   useEffect(() => {
     const c = subs[currentSub];
-    if (!c) { retireTrack(videoRef.current); setVtt(null); return; }
+    if (!c) { setSubText(null); return; }
     const hit = vttCache.current.get(c.url);
-    if (hit) { retireTrack(videoRef.current, hit); setVtt({ lang: c.lang, label: c.label, url: hit }); setSubFailed(false); return; }
+    if (hit) { setSubText((s) => (s?.sub.url === c.url ? s : { sub: c, text: hit })); setSubFailed(false); return; }
     let alive = true;
     setSubFailed(false);
-    void toVttBlobUrl(c.url).then((url) => {
+    void fetchVtt(c.url).then((text) => {
       if (!alive) return;
-      if (!url) {
+      if (!text) {
         /* A subtitle host without permissive CORS cannot be read from a browser at all, and
          * that is most of them. Saying so beats a row that ticks and shows nothing. A track
          * that was turned on BY ITSELF says nothing: the next one in its language is tried. */
-        retireTrack(videoRef.current);
-        setVtt(null);
+        setSubText(null);
         if (subPicked.current) { setSubFailed(true); return; }
         setSubBad((b) => new Set(b).add(c.url));
         setCurrentSub(-1);
         return;
       }
-      vttCache.current.set(c.url, url);
-      retireTrack(videoRef.current, url);
-      setVtt({ lang: c.lang, label: c.label, url });
+      vttCache.current.set(c.url, text);
+      setSubText({ sub: c, text });
     });
     return () => { alive = false; };
   }, [subs, currentSub]);
+
+  /* SUBTITLE TIMING. An add-on's file was often made for another copy of the film, and then every line is
+   * early or late. `timing` is how the shown file is moved: found by listening to the film (lib/subSync),
+   * by itself the first time an add-on's file is shown and again from the box, or set there by hand. It is
+   * kept per copy and file, so a film left and resumed is not listened to twice.
+   *
+   * The stream's OWN subtitles were made with it and are left alone, unless the viewer asks. */
+  const timingId = () => timingKey(source?.media?.key, videoRef.current?.duration ?? 0, subText?.sub.url ?? '');
+  const setTimingKept = (next: SubTiming) => { setTiming(next); saveTiming(timingId(), next); };
+  const runSync = (asked: boolean) => {
+    const v = videoRef.current;
+    if (!v || !source || !subText) return;
+    syncRun.current?.abort();
+    const run = new AbortController();
+    syncRun.current = run;
+    setSyncState('busy');
+    // A stream made as it plays (HLS) is no file to read; one only served that way here still is.
+    const res: Promise<SyncResult> = source.kind === 'hls' ? Promise.resolve({ kind: 'blocked' })
+      : syncSubs({ url: source.url, video: v, vtt: subText.text, audioIndex: Math.max(0, curAudio), asked, signal: run.signal });
+    void res.then((r) => {
+      if (run.signal.aborted) return;
+      setSyncState(r.kind);
+      if (r.kind === 'synced') setTimingKept({ offset: r.offset, rate: r.rate });
+    }).catch(() => { /* another file, or the player closed */ });
+  };
+  const nudge = (by: number) => {
+    syncRun.current?.abort();          // the viewer's hand wins over one still listening
+    setSyncState('');
+    setTimingKept({ ...timing, offset: Math.round((timing.offset + by) * 100) / 100 });
+  };
+  const runSyncRef = useRef(runSync);
+  useEffect(() => { runSyncRef.current = runSync; });
+  useEffect(() => {
+    setTiming(IN_TIME);
+    setSyncState('');
+    const v = videoRef.current;
+    if (!subText || !v) return;
+    const begin = () => {
+      const kept = loadTiming(timingKey(source?.media?.key, v.duration, subText.sub.url));
+      if (kept) setTiming(kept);
+      else if (subText.sub.source) runSyncRef.current(false);
+    };
+    // Once it plays: the length is known, and the picture came first.
+    const playing = v.readyState >= 3 && !v.paused && v.duration > 0;
+    if (playing) begin(); else v.addEventListener('playing', begin, { once: true });
+    return () => { v.removeEventListener('playing', begin); syncRun.current?.abort(); };
+  }, [subText, source]);
+
+  /* The file as it is moved, mounted. A new one takes the last one's place, which is let go of then. */
+  useEffect(() => {
+    if (!subText) { retireTrack(videoRef.current); setVtt(null); return; }
+    const url = vttBlobUrl(retime(subText.text, timing));
+    retireTrack(videoRef.current, url);
+    setVtt({ lang: subText.sub.lang, label: subText.sub.label, url });
+    return () => URL.revokeObjectURL(url);
+  }, [subText, timing]);
 
   /* THE SUBTITLES ARE DRAWN BY THE PLAYER, in a layer of their own over the picture and the
    * controls' shade, not by the browser inside the <video>. The browser still loads the track and
@@ -989,10 +1056,7 @@ export default function VideoPlayer() {
   }, [vtt, nativeCues]);
 
   // drop every converted subtitle when the source changes (and on unmount)
-  useEffect(() => () => {
-    vttCache.current.forEach((u) => URL.revokeObjectURL(u));
-    vttCache.current.clear();
-  }, [source]);
+  useEffect(() => () => vttCache.current.clear(), [source]);
 
   /* WHERE THE INTRO, RECAP AND CREDITS ARE — for a film as much as for an episode.
    *
@@ -1371,7 +1435,59 @@ export default function VideoPlayer() {
     bump();
   }, [bump]);
   useEffect(() => { exitTvNavRef.current = exitTvNav; }, [exitTvNav]);
-  useEffect(() => { uiBusyRef.current = menuOpen || audioOpen || epPanelOpen; }, [menuOpen, audioOpen, epPanelOpen]);
+  useEffect(() => {
+    const was = uiBusyRef.current;
+    uiBusyRef.current = menuOpen || audioOpen || epPanelOpen;
+    /* The idle clock runs out unheard while a box or the shelf is up: closing it starts the clock again, or
+     * the bar stayed over the film until the next press. */
+    if (IS_TV && was && !uiBusyRef.current) bump();
+  }, [menuOpen, audioOpen, epPanelOpen, bump]);
+
+  /* ---- THE REMOTE IS NEVER LOST WHILE THE PLAYER IS UP (TV) -----------------------------------------
+   * Two ways it was, and both read as a frozen player with nothing highlighted:
+   *   · TAKEN: something on the page or title screen underneath focused itself. It is taken back at once.
+   *   · DROPPED: the control it stood on went — Next Episode on a season's last, a subtitle list refilled —
+   *     and the browser hands focus to <body> without a word. Looked for after each render, a moment later,
+   *     so whatever put the control away has first had its own say about where the remote goes.
+   * Sheets over the player (sign-in, report) and the screensaver are not under it, and are left alone. */
+  const holdRemote = useCallback(() => {
+    const root = overlayRef.current;
+    if (!root) return;
+    if (!tvNavRef.current) { root.focus({ preventScroll: true }); return; }
+    const box = root.querySelector<HTMLElement>('.vp-box');
+    const last = rowIcons(root).find((el) => el.id === rowLast.current);
+    const to = box ? box.querySelector<HTMLElement>('.vp-opt.on') ?? box.querySelector<HTMLElement>('.vp-opt, .vp-box-back')
+      : root.querySelector<HTMLElement>('.vp-eprail.open .vp-epcard.now') ?? root.querySelector<HTMLElement>('.vp-eprail.open .vp-epcard') ?? last ?? barRef.current;
+    to?.focus({ preventScroll: true });
+  }, []);
+  const playerUp = IS_TV && !!source && !parked;
+  useEffect(() => {
+    if (!playerUp) return;
+    const before = document.activeElement as HTMLElement | null;
+    if (before && before !== document.body && before.closest('#overlay, .tv-shell')) overlayRef.current?.focus({ preventScroll: true });
+    const onIn = (e: FocusEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!ppOpenRef.current && el?.closest?.('#overlay, .tv-shell')) holdRemote();
+    };
+    document.addEventListener('focusin', onIn);
+    return () => {
+      document.removeEventListener('focusin', onIn);
+      // Closed outright: back to what started it, if that is still there.
+      if (!usePlayer.getState().source && before?.isConnected && before.closest('#overlay')) before.focus({ preventScroll: true });
+    };
+  }, [playerUp, holdRemote]);
+  const lostLook = useRef(0);
+  useEffect(() => {
+    if (!playerUp || !tvNav || lostLook.current) return;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    lostLook.current = window.setTimeout(() => {
+      lostLook.current = 0;
+      const p = usePlayer.getState();
+      if (!p.source || p.parked || ppOpenRef.current || !tvNavRef.current) return;
+      if (!document.activeElement || document.activeElement === document.body) holdRemote();
+    }, 80);
+  });
+  useEffect(() => () => window.clearTimeout(lostLook.current), []);
 
   /* WHERE THE REMOTE LANDS IN THE CONTROL BAR, and where it goes back to when a panel over the
    * bar closes. Both are the same problem — something has just appeared or disappeared and focus
@@ -1865,6 +1981,12 @@ export default function VideoPlayer() {
       }
 
       const k = e.key;
+      const arrow = k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight';
+      /* Between two episodes the controls are out of sight (`held`): a press then moved a highlight nobody
+         could see, and OK set the episode being left playing again behind the black. */
+      if (heldRef.current && (arrow || k === 'Enter' || k === ' ')) { consume(); return; }
+      /* Pressed with nothing selected: this press puts the selection back. */
+      if (tvNav && arrow && (!document.activeElement || document.activeElement === document.body)) { consume(); holdRemote(); bump(); return; }
       const onBar = document.activeElement === barRef.current;
 
       /* 2. THE EPISODE RAIL owns the D-pad while it is up, and unlike the gear menu it cannot
@@ -2079,7 +2201,7 @@ export default function VideoPlayer() {
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('keyup', onKeyUp, true);
     };
-  }, [source, tvNav, menuOpen, audioOpen, epPanelOpen, tvSeek, tvSeekRelease, commitSeek, enterTvNav, togglePlay, close, bump]);
+  }, [source, tvNav, menuOpen, audioOpen, epPanelOpen, tvSeek, tvSeekRelease, commitSeek, enterTvNav, togglePlay, close, bump, holdRemote]);
 
   // A pending scrub must never outlive the player (or the source it was measured against) — and
   // neither must the ramp that is driving it.
@@ -2260,6 +2382,8 @@ export default function VideoPlayer() {
     if (!source) { setSwitching(null); window.clearTimeout(switchTimer.current); }
     setJumping(false); window.clearTimeout(jumpTimer.current);
   }, [source]);
+  // Back while the next episode was on its way: it is not coming (DetailModal `startWatch`).
+  useEffect(() => { if (parked) { setSwitching(null); window.clearTimeout(switchTimer.current); } }, [parked]);
   useEffect(() => { if (errKind) { setSwitching(null); window.clearTimeout(switchTimer.current); } }, [errKind]);
   useEffect(() => () => { window.clearTimeout(switchTimer.current); window.clearTimeout(jumpTimer.current); }, []);
 
@@ -2299,6 +2423,7 @@ export default function VideoPlayer() {
     return () => window.clearTimeout(id);
   }, [source, switching]);
   const held = !errKind && !holdOver && switching != null;
+  heldRef.current = held;
   // When it lands, the controls are shown afresh (and fade on the usual timer), as on any wake.
   const wasHeld = useRef(true);
   useEffect(() => {
@@ -2660,6 +2785,10 @@ export default function VideoPlayer() {
     if (!srcs || srcKey(x) === curSrc) return;
     srcs.play(x, lang, videoRef.current?.currentTime ?? 0);
   };
+  // The shift as it is at the scene on screen: with another film speed it grows as the film goes on.
+  const moved = timing.offset !== 0 || timing.rate !== 1;
+  const shiftNow = moved ? timing.offset + (shownTime - timing.offset) * (1 - 1 / timing.rate) : 0;
+  const shiftText = `${shiftNow < 0 ? '−' : '+'}${Math.abs(shiftNow).toFixed(2)}s`;
   const curSubLang = currentSub >= 0 ? normalizeSubLang(subs[currentSub]?.lang || '').code : null;
   const subOpen = menuOpen && menuDoor === 'subs' && boxLevel ? subGroups.find((g) => g.lang === boxLevel) : undefined;
   const moreSec = menuOpen && menuDoor === 'more' ? (MORE_SECS.find((m) => m.key === boxLevel)?.key ?? null) : null;
@@ -2697,7 +2826,20 @@ export default function VideoPlayer() {
                 onClick={() => toggleMenu('subs')}>{IcSubs}</button>
               {menuOpen && menuDoor === 'subs' && (
                 <div className="vp-box" role="menu" aria-label={t('menu.subtitles')} onKeyDown={onBoxKey}>
-                  {subOpen ? (
+                  {boxLevel === TIMING ? (
+                    <>
+                      {backRow(t('menu.sub_timing'))}
+                      <OptRow on={syncState === 'synced'} label={t('menu.sub_sync')} sub={syncState === 'busy' ? t('menu.sub_sync_busy') : undefined}
+                        onClick={() => { if (syncState !== 'busy') runSync(true); }} />
+                      <OptRow on={false} label={t('menu.sub_later')} sub={`+${TIMING_STEP}s`} onClick={() => nudge(TIMING_STEP)} />
+                      <OptRow on={false} label={t('menu.sub_earlier')} sub={`−${TIMING_STEP}s`} onClick={() => nudge(-TIMING_STEP)} />
+                      <OptRow on={false} label={t('menu.sub_original')} onClick={() => { nudge(0); setTimingKept(IN_TIME); }} />
+                      <div className={`vp-box-note${syncState === 'unsure' || syncState === 'blocked' ? ' warn' : ''}`} role="status">
+                        {syncState === 'unsure' ? t('menu.sub_sync_unsure') : syncState === 'blocked' ? t('menu.sub_sync_blocked')
+                          : t('menu.sub_shift', { n: shiftText })}
+                      </div>
+                    </>
+                  ) : subOpen ? (
                     <>
                       {backRow(subOpen.name)}
                       {subOpen.items.map(({ s: c, i }, n) => {
@@ -2713,6 +2855,10 @@ export default function VideoPlayer() {
                     <>
                       <div className="vp-box-title">{t('menu.subtitles')}</div>
                       <OptRow on={currentSub < 0} label={t('menu.off')} onClick={() => { selectSub(-1); setMenuOpen(false); }} />
+                      {subText && (
+                        <OptRow dataKey={TIMING} on={false} drill label={t('menu.sub_timing')} sub={syncState === 'busy' ? t('menu.sub_sync_busy') : moved ? shiftText : undefined}
+                          onClick={() => setBoxLevel(TIMING)} />
+                      )}
                       {subGroups.map((g) => (
                         <OptRow key={g.lang} dataKey={g.lang} on={curSubLang === g.lang} label={g.name} drill={g.items.length > 1}
                           onClick={() => {

@@ -129,6 +129,21 @@ async function transcodeWindow(ff: FFmpeg, codec: string, bytes: Uint8Array, ind
   });
 }
 
+/** The same sound as plain mono samples at `rate`, for listening to rather than playing (lib/subSync). */
+export async function decodeToPcm(codec: string, packets: Uint8Array[], rate: number): Promise<Float32Array> {
+  const ff = await loadDecoder();
+  const fmt = RAW_FORMAT[codec] || 'ac3';
+  const bytes = new Uint8Array(await new Blob(packets as BlobPart[]).arrayBuffer());
+  return serialise(async () => {
+    await ff.writeFile(`s.${fmt}`, bytes);
+    const code = await ff.exec(['-f', fmt, '-i', `s.${fmt}`, '-ac', '1', '-ar', String(rate), '-f', 's16le', 's.pcm']);
+    if (code !== 0) throw new Error(`ffmpeg exited ${code}`);
+    const data = await ff.readFile('s.pcm') as Uint8Array;
+    try { await ff.deleteFile(`s.${fmt}`); await ff.deleteFile('s.pcm'); } catch { /* fine */ }
+    return Float32Array.from(new Int16Array(data.buffer, data.byteOffset, data.byteLength >> 1), (x) => x / 32768);
+  });
+}
+
 /* MediaSource rejects an append while another is in flight on the SAME buffer. Video and
  * audio get separate queues because they are separate buffers. */
 function makeAppender(sb: SourceBuffer) {

@@ -275,6 +275,16 @@ const SEED: Record<string, string> = {
   // a "still asking" state the old eager-fetch one never needed.
   'menu.loading_subs': 'Looking for subtitles…',
   'menu.sub_failed': 'That subtitle couldn’t be loaded — its host blocks direct downloads. Try another.',
+  // The subtitle box's timing page: lines moved to fit the film's speech, by itself or by hand.
+  'menu.sub_timing': 'Subtitle timing',
+  'menu.sub_sync': 'Sync to the speech',
+  'menu.sub_sync_busy': 'Listening…',
+  'menu.sub_later': 'Show later',
+  'menu.sub_earlier': 'Show earlier',
+  'menu.sub_original': 'Original timing',
+  'menu.sub_shift': 'Moved {n}',
+  'menu.sub_sync_unsure': 'Couldn’t match these subtitles to the speech. Try again in another scene, or use the buttons above.',
+  'menu.sub_sync_blocked': 'This video’s sound can’t be checked here. Use the buttons above.',
   // The player's episode rail (Down from the scrubber; the Episodes button on the web).
   'player.more_episodes': 'More Episodes',
   'player.now_playing': 'Now Playing',
