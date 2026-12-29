@@ -1,9 +1,10 @@
 import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { useMetaOf, useWarmDetail, useImdbTrailer } from '../lib/queries';
+import { useMetaOf, useWarmDetail, useImdbTrailer, usePrefetchImdbTrailer } from '../lib/queries';
 import { usePageRows } from '../lib/pageRows';
 import { previewDwellMs } from '../lib/tvPreviewPolicy';
 import { useBootDone } from '../lib/bootGate';
+import { noteTrailerLoad, trailerCeilingPx } from '../lib/trailerSpeed';
 import { INTRO_SKIP, useVideoTrailer } from '../components/DetailModal/useVideoTrailer';
 import { useSettings } from '../stores/settings';
 import { useT } from '../i18n/i18n';
@@ -652,6 +653,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const artSlotRef = useRef<HTMLDivElement | null>(null);
   const trailer = useImdbTrailer(trailersOn ? dwelt?.imdb : undefined);
   const trailerUrl = trailer.data?.url || undefined;
+  const prefetchTrailers = usePrefetchImdbTrailer();
   const stopTrailer = useCallback(() => {
     if (!playingRef.current) return;
     playingRef.current = false;
@@ -693,7 +695,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       startAt: INTRO_SKIP,                     // past the green rating card and the studio logos
       cropScale: 1,                            // TV: the crop is laid out, never transformed
       coverAspect: coverOf(trailer.data?.aspect),
-      maxRenditionPx: 1280,
+      maxRenditionPx: trailerCeilingPx(),      // 720p at most, less on a slow connection
+      onLoad: noteTrailerLoad,
       sound,
       fadeSoundMs: TRAILER_FADE_MS,
       restartKey: dwelt?.id != null ? String(dwelt.id) : undefined,
@@ -1248,6 +1251,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
         const m = rows[r]?.items[c];
         if (m?.titleLogo) keep(logosKept.current, imgW(m.titleLogo, LOGO_W), LOGOS_KEPT);
       }
+      /* Their trailers' addresses too: up to a second of the next one's wait. */
+      if (trailersOn) prefetchTrailers(near.map(([r, c]) => rows[r]?.items[c]?.imdb));
       /* On the featured row both panels are hidden: each takes a title one press away, above and below —
          and the boxes top-right their pictures. */
       if (feat) {
@@ -1278,7 +1283,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       for (const c of [col + 2, col - 2]) if (row.items[c]) facePic(bgSrc(row.items[c]));
       timers.current.rest = window.setTimeout(rest, REST_NEXT_MS);
     }, SETTLE_MS);
-  }, [rows, featAt, p, trackAt, infoTo, writeInfo, faceTo, writeFace, facePic, artTo, holdArt, warm, warmFeatured]);
+  }, [rows, featAt, p, trackAt, infoTo, writeInfo, faceTo, writeFace, facePic, artTo, holdArt, warm, warmFeatured, trailersOn, prefetchTrailers]);
 
   useLayoutEffect(() => { apply(); }, [apply]);
   useEffect(() => {

@@ -262,6 +262,9 @@ export interface VideoTrailerOptions {
   /** Told `true` at the reveal and `false` when a revealed trailer goes — the TV's red-button guide
    *  (lib/tvSoundHint.ts) hangs off it. */
   onShown?: (shown: boolean) => void;
+  /** Told once how long the file took from the mount to be ready to play at `startAt` — or, with
+   *  `ready` false, how long it had been loading when it was taken away (lib/trailerSpeed). */
+  onLoad?: (ms: number, ready: boolean) => void;
 }
 
 /* ---- A VOLUME RAMP -------------------------------------------------------------------------------
@@ -315,6 +318,8 @@ export function useVideoTrailer(
   onFailRef.current = opts?.onFail;
   const onShownRef = useRef(opts?.onShown);
   onShownRef.current = opts?.onShown;
+  const onLoadRef = useRef(opts?.onLoad);
+  onLoadRef.current = opts?.onLoad;
   /* Held in a ref, not read from `opts` inside the effect: the renditions arrive in a fresh
    * object on every render, and the effect deliberately runs only when `src` changes (anything
    * else would restart the video). The ref keeps the two in step without widening the deps. */
@@ -369,6 +374,14 @@ export function useVideoTrailer(
      * `el` — can still take this row's listeners off a SHARED element. Without it the one element
      * would accumulate a full set of handlers for every row ever focused. */
     let detachListeners: (() => void) | null = null;
+    /* When the file began loading; 0 before that and once `onLoad` has been told. */
+    let loadFrom = 0;
+    const loaded = (ready: boolean) => {
+      if (!loadFrom) return;
+      const ms = performance.now() - loadFrom;
+      loadFrom = 0;
+      onLoadRef.current?.(ms, ready);
+    };
     /* Re-runs `place` when the slot changes size (a card that grows, a resize). */
     let resizeObs: ResizeObserver | null = null;
 
@@ -613,12 +626,18 @@ export function useVideoTrailer(
       };
       tick();
 
+      /* `canplay` can come for the top of the file before the seek has been asked for. */
+      const onCanPlay = () => { if (!v.seeking && v.readyState >= 3 && begun) loaded(true); };
+      let begun = false;
+      loadFrom = performance.now();
+      v.addEventListener('canplay', onCanPlay);
       v.addEventListener('timeupdate', onTime);
       v.addEventListener('seeking', onSeeking);
       v.addEventListener('ended', teardown);
       v.addEventListener('error', fail);
       v.addEventListener('pause', onPause);
       detachListeners = () => {
+        v.removeEventListener('canplay', onCanPlay);
         v.removeEventListener('timeupdate', onTime);
         v.removeEventListener('seeking', onSeeking);
         v.removeEventListener('ended', teardown);
@@ -638,6 +657,8 @@ export function useVideoTrailer(
         if (startAt > 0 && Number.isFinite(v.duration) && startAt < v.duration - 10) {
           try { v.currentTime = startAt; } catch { /* a browser that refuses just plays from 0 */ }
         }
+        begun = true;
+        onCanPlay();
         // Muted autoplay is permitted everywhere, but a set can still refuse (power saving, an
         // ancient policy); treat a rejection as this engine failing rather than a dead billboard.
         // Muted autoplay is permitted everywhere, but a set can still refuse; a rejection is this
@@ -656,7 +677,13 @@ export function useVideoTrailer(
       if (v.readyState >= 1) start();
       else v.addEventListener('loadedmetadata', start, { once: true });
 
-      revealTimer = window.setTimeout(show, holdMs + REVEAL_FALLBACK);
+      /* The fallback is for a video that plays without reporting it, not for one still loading: that
+       * was a frozen frame over the artwork (a slow connection, 9s after the rest). It waits on. */
+      const fallback = () => {
+        if (v.readyState >= 3 && !v.seeking && !v.paused) show();
+        else revealTimer = window.setTimeout(fallback, 500);
+      };
+      revealTimer = window.setTimeout(fallback, holdMs + REVEAL_FALLBACK);
     }, mountDelay);
 
     return () => {
@@ -666,6 +693,7 @@ export function useVideoTrailer(
        * `requestVideoFrameCallback` path self-stops — a detached, paused video presents no
        * frames — which is exactly the kind of difference that leaks only on old hardware. */
       done = true;
+      loaded(false);
       window.clearTimeout(mountTimer);
       if (revealTimer) window.clearTimeout(revealTimer);
       if (holdTimer) window.clearTimeout(holdTimer);
