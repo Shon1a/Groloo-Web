@@ -60,6 +60,9 @@ const SUGGESTIONS = 8;
 /** Results the grid wants before it stops asking for pages by itself, and how many pages it may ask. */
 const FILL = COLS * 2;
 const FILL_PAGES = 4;
+/** Results it goes on to have in hand, once the query has stood this long. */
+const AHEAD = COLS * 7;
+const SETTLED_MS = 250;
 /** How long a Right pressed before the results are in stays owed (see `enter`). */
 const OWED_MS = 3000;
 const ARROWS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
@@ -645,6 +648,21 @@ const SearchGrid = memo(function SearchGrid({ desc, front, extra, emptyText, onO
     if (filling && !q.isFetching) void q.fetchNextPage();
   }, [filling, q]);
   const waiting = !items.length && filling;
+  /* AND ONCE THE LETTERS HAVE STOPPED, ENOUGH TO WALK. After the cards with no picture are dropped a first
+     page is often seven to twelve titles, and a search nobody has made before takes the server a second or
+     more a page: asked for only as the remote came into the grid, the third row stood bare. So pages keep
+     coming until AHEAD titles are in hand past the remote (`reach`, the first tile of the furthest row it
+     has been on; -1 before it comes into the grid, when a few pages are enough). */
+  const [reach, setReach] = useState(-1);
+  useEffect(() => { setReach(-1); }, [desc]);
+  const short = !stale && !loading && !!q.hasNextPage && items.length < Math.max(0, reach) + AHEAD
+    && pages < (reach < 0 ? FILL_PAGES : FILL_PAGES * 2 + reach);
+  const { isFetching, fetchNextPage } = q;
+  useEffect(() => {
+    if (!short || isFetching) return;
+    const id = window.setTimeout(() => { void fetchNextPage(); }, reach < 0 ? SETTLED_MS : 0);
+    return () => window.clearTimeout(id);
+  }, [short, isFetching, fetchNextPage, desc, pages, reach]);
   // A new set of results starts at the top.
   useEffect(() => {
     if (stale || loading || waiting) return;
@@ -702,22 +720,26 @@ const SearchGrid = memo(function SearchGrid({ desc, front, extra, emptyText, onO
      that clips the rows hides the next one from it. */
   const [upto, setUpto] = useState(FIRST_TILES);
   const landed = useRef(new Set<string>());
+  const [firstIn, setFirstIn] = useState(false);
   const onLanded = useCallback((id: string) => {
     landed.current.add(id);
+    if (shownItems.current.slice(0, FIRST_TILES).every((m) => landed.current.has(idOf(m)))) setFirstIn(true);
     setUpto((u) => (shownItems.current.slice(0, u).every((m) => landed.current.has(idOf(m))) ? Math.min(u + COLS * 2, Math.max(u, shownItems.current.length)) : u));
   }, []);
-  useEffect(() => { setUpto(FIRST_TILES); }, [desc]);
+  useEffect(() => { setUpto(FIRST_TILES); setFirstIn(false); }, [desc]);
+  // Titles that arrive once all before them are in: nothing is left to land, so they are let in here.
+  const count = items.length;
+  useEffect(() => {
+    if (count > upto && shownItems.current.slice(0, upto).every((m) => landed.current.has(idOf(m)))) setUpto(Math.min(upto + COLS * 2, count));
+  }, [count, upto]);
   // The first screen is in: the first row's big pictures, for when the remote comes into the grid.
-  const firstIn = upto > FIRST_TILES;
   useEffect(() => {
     if (firstIn && !rowsRef.current?.contains(document.activeElement)) aheadPics('search', shownItems.current.slice(0, COLS).map(bigOf));
   }, [firstIn, desc]);
-  /* The next page is asked for a page ahead of the remote — on a first page of twenty, as it comes into
-     the grid — so walking down never meets the bottom, nor tiles whose pictures have only just been asked for. */
   const onTile = (e: ReactFocusEvent<HTMLDivElement>) => {
     const i = Number((e.target as HTMLElement).dataset.gi);
     setUpto((u) => Math.max(u, i - (i % COLS) + COLS * 5));
-    if (i >= items.length - COLS * 7 && q.hasNextPage && !q.isFetchingNextPage) void q.fetchNextPage();
+    setReach((x) => Math.max(x, i - (i % COLS)));
   };
 
   if (loading || waiting) {
