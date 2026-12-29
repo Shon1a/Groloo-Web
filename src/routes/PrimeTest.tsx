@@ -2,7 +2,9 @@ import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo
 import { useQueryClient } from '@tanstack/react-query';
 import { useMetaOf, useWarmDetail, useImdbTrailer } from '../lib/queries';
 import { usePageRows } from '../lib/pageRows';
-import { useVideoTrailer } from '../components/DetailModal/useVideoTrailer';
+import { previewDwellMs } from '../lib/tvPreviewPolicy';
+import { useBootDone } from '../lib/bootGate';
+import { INTRO_SKIP, useVideoTrailer } from '../components/DetailModal/useVideoTrailer';
 import { useSettings } from '../stores/settings';
 import { useT } from '../i18n/i18n';
 import { imgW } from '../lib/img';
@@ -210,11 +212,14 @@ const SKEL_POLL_MS = 32;
    remote ever comes down. Off with localStorage['groloo.primewarm']='0' (to A/B it on the set). */
 const WARM_MS = 160;
 
-/* HOLD-OK TRAILERS. A deliberate hold of OK on a rested title plays its trailer (IMDb MP4, the same
-   pipeline the home hero uses — useImdbTrailer + useVideoTrailer) on that title's big-picture surface:
-   the top-right backdrop for a standard row, the featured card for the featured row. NOT autoplay —
-   the user's call, so a trailer never starts itself and never costs a frame unasked. A tap still opens
-   the title; a hold past TRAILER_HOLD_MS starts the trailer instead. */
+/* TRAILERS. A title the remote has rested on for TRAILER_AUTO_MS plays its trailer by itself (the user's
+   call, 2026-12-29; it was hold-OK only before) — IMDb's MP4, the same pipeline the home hero uses
+   (useImdbTrailer + useVideoTrailer) — on that title's big-picture surface: the top-right backdrop for
+   a standard row, the featured card for the featured row. The wait is spent getting it ready: its
+   address is asked for as the remote settles, and the file loads, seeked and paused, from
+   previewDwellMs on — not sooner, or every card walked past would mount a video (lib/tvPreviewPolicy).
+   A tap of OK opens the title; a hold past TRAILER_HOLD_MS starts the trailer at once, or again. */
+const TRAILER_AUTO_MS = 3000;
 const TRAILER_HOLD_MS = 450;
 /* The sound rises from silence over this long when the picture is revealed (useVideoTrailer fadeSoundMs). */
 const TRAILER_FADE_MS = 1000;
@@ -619,10 +624,9 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   /* Whether the press being applied is a held key's step. */
   const pressHeld = useRef(false);
 
-  /* ---- HOLD-OK TRAILERS ---------------------------------------------------------------------------
-     A trailer plays only on a deliberate hold of OK — never autoplay. `dwelt` is the title the remote
-     is resting on; its IMDb trailer is resolved while it rests (useImdbTrailer), so a hold starts at
-     once. `playing` mounts ONE shared <video> (useVideoTrailer) in `slotRef`, positioned over the
+  /* ---- TRAILERS -----------------------------------------------------------------------------------
+     `dwelt` is the title the remote is resting on; its IMDb trailer is resolved while it rests
+     (useImdbTrailer). `playing` mounts ONE shared <video> (useVideoTrailer) in `slotRef`, positioned over the
      active surface — the featured card, or the top-right backdrop — and torn down the moment anything
      moves. `playingRef` mirrors `playing` for the imperative handlers (step/back/exit). */
   const trailersOn = useSettings((s) => s.settings.tvRowTrailers);
@@ -630,6 +634,16 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const [playing, setPlaying] = useState(false);
   const [sound, setSound] = useState(true);
   const playingRef = useRef(false);
+  /* THE COUNT TO A TRAILER THAT STARTS ITSELF. `autoAt`: when it is due (performance.now), set as the
+     remote lands on a title; 0 once it is spent — a trailer stopped, finished or failed does not start
+     again until the remote moves or comes back. `rests` counts the rests, so one on the same title as
+     the last still arms. `waiting`: it is mounted and loading but not on screen yet, so to every press
+     nothing is playing. */
+  const autoAt = useRef(0);
+  const [rests, setRests] = useState(0);
+  const waiting = useRef(false);
+  const [trailerWait, setTrailerWait] = useState(0);
+  const armTrailer = () => { autoAt.current = performance.now() + TRAILER_AUTO_MS; };
   /* The trailer mounts INSIDE whichever surface it plays on — the featured card, or the standard-row
      backdrop — so that surface's own gradient and wordmark paint over it, exactly as over the still.
      Each slot sits in its surface's DOM, between the picture and the fade; `slotRef` points at the
@@ -641,12 +655,14 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const stopTrailer = useCallback(() => {
     if (!playingRef.current) return;
     playingRef.current = false;
+    waiting.current = false;
     slotRef.current?.classList.remove('is-live');
     /* If a trailer was carrying the title screen's backdrop, let that screen show its own picture again. */
     document.body.classList.remove('pv-trailer-bg');
     setPlaying(false);
   }, []);
-  const playTrailer = () => {
+  /* `wait`: ms to hold it back, loading, before it plays (0: a held OK, at once). */
+  const playTrailer = (wait = 0, auto = false) => {
     if (!trailersOn || !trailerUrl || playingRef.current) return;
     const s = st.current;
     const it = rows[s.row]?.items[s.cols[s.row] ?? 0];
@@ -661,6 +677,9 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     slotRef.current = node;
     node.classList.add('is-live');            // reveal the active slot before the hook measures it
     playingRef.current = true;
+    waiting.current = auto;
+    autoAt.current = 0;
+    setTrailerWait(wait);
     setSound(true);
     setPlaying(true);
   };
@@ -671,15 +690,36 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     dwelt?.title ?? '',
     {
       renditions: trailer.data?.urls,
+      startAt: INTRO_SKIP,                     // past the green rating card and the studio logos
       cropScale: 1,                            // TV: the crop is laid out, never transformed
       coverAspect: coverOf(trailer.data?.aspect),
       maxRenditionPx: 1280,
       sound,
       fadeSoundMs: TRAILER_FADE_MS,
       restartKey: dwelt?.id != null ? String(dwelt.id) : undefined,
+      holdMs: trailerWait,
       onFail: stopTrailer,
+      /* Played through, it is over for the page too — or the next Back would be spent on stopping it. */
+      onShown: (on) => { if (on) waiting.current = false; else stopTrailer(); },
     },
   );
+  const playTrailerRef = useRef(playTrailer);
+  playTrailerRef.current = playTrailer;
+  /* Not under the start-up splash: the count begins as it goes. (Before the effect below, which reads it.) */
+  const booted = useBootDone();
+  useEffect(() => { if (booted && autoAt.current) armTrailer(); }, [booted]);
+  /* Rested, and its trailer known: mount it once the remote has clearly stopped, to play when due. */
+  useEffect(() => {
+    const due = autoAt.current;
+    if (!booted || !trailersOn || !trailerUrl || !due || playingRef.current) return;
+    const mountAt = due - TRAILER_AUTO_MS + Math.min(previewDwellMs(), TRAILER_AUTO_MS);
+    const id = window.setTimeout(() => {
+      /* Moved on, pressed, or left the page meanwhile: `autoAt` is no longer this rest's. */
+      if (autoAt.current !== due || document.hidden || document.activeElement !== rootRef.current) return;
+      playTrailerRef.current(Math.max(0, due - performance.now()), true);
+    }, Math.max(0, mountAt - performance.now()));
+    return () => window.clearTimeout(id);
+  }, [booted, rests, trailerUrl, dwelt?.imdb, trailersOn]);
   /* Where the track stands with row `r` on the focus line. */
   const trackAt = useCallback((r: number) => `translate3d(0, ${Math.round((FOCUS_BOTTOM - (tops[r] + TITLE_H + tileH(rows[r]))) * p)}px, 0)`, [p, rows, tops]);
 
@@ -1163,6 +1203,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       const dy = s.row > was.row ? -1 : 1;
       const dx = col > was.col ? -1 : 1;
       if (was.row < 0) {
+        /* The page's first title, the remote already on it: its count starts now, not at the focus. */
+        if (document.activeElement === rootRef.current) armTrailer();
         if (featAt >= 0) faceTo('enter', rows[featAt].items[s.cols[featAt] ?? 0], rows[featAt], s.cols[featAt] ?? 0);
         if (!feat) {
           infoTo('enter', item, row, col, 0, -1);
@@ -1198,7 +1240,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
          canTrail), so skip the whole re-render when trailers are off; when on, defer it as a transition so a
          press that lands while this rest's render is in flight preempts it instead of colliding with the move
          (the far-from-press frames a held/quick-second press showed were this render landing mid-glide). */
-      if (trailersOn) startTransition(() => setDwelt(item));
+      if (trailersOn) startTransition(() => { setDwelt(item); setRests((n) => n + 1); });
       rootRef.current?.classList.add('is-still');
       warm(item, undefined, () => shown.current.item === item, item.bgArt);
       const near: [number, number][] = [[s.row, col + 1], [s.row, col - 1], [s.row + 1, s.cols[s.row + 1] ?? 0], [s.row - 1, s.cols[s.row - 1] ?? 0]];
@@ -1535,7 +1577,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     /* OK pressed, its title screen not mounted yet (openPv): the press is spent on nothing. */
     if (leaving.current.id !== '') return true;
     /* A playing trailer takes Back first: it stops and the page stays where it is. */
-    if (playingRef.current) { stopTrailer(); return true; }
+    if (playingRef.current && !waiting.current) { stopTrailer(); return true; }
     const root = rootRef.current;
     const track = trackRef.current;
     if (!root || !track || document.activeElement !== root) return false;
@@ -1788,8 +1830,9 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const lastStep = useRef(0);
   const step = (dir: 'up' | 'down' | 'left' | 'right', held = false) => {
     /* A directional press stops a playing trailer. (The hint is hidden only on a real move — below,
-       next to apply() — so a blocked press, e.g. Left at column 0, does not make it vanish.) */
-    stopTrailer();
+       next to apply() — so a blocked press, e.g. Left at column 0, does not make it vanish.) One still
+       loading is dropped by a real move, or by the remote leaving the page (onBlur). */
+    if (!waiting.current) stopTrailer();
     const s = st.current;
     const col = s.cols[s.row] ?? 0;
     if (dir === 'up') {
@@ -1807,6 +1850,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     /* A real move: hide the hint until the next rest re-adds `is-still` (no React render — the hint
        element stays mounted, CSS just fades it under the class). */
     rootRef.current?.classList.remove('is-still');
+    stopTrailer();
+    armTrailer();
     lastStep.current = performance.now();
     pressHeld.current = held;
     apply();
@@ -1833,6 +1878,14 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     if (e.key === 'Enter') {
       if (e.repeat) return;                    // the OS repeats a held OK; the hold timer is enough
       enter.current.down = true;
+      /* The press takes over from the count: a tap opens the title, a hold plays the trailer now. */
+      autoAt.current = 0;
+      if (waiting.current) {
+        enter.current.held = true;             // spent, as below
+        stopTrailer();
+        openPv(rows[s.row], rows[s.row].items[s.cols[s.row] ?? 0]);
+        return;
+      }
       /* OK while a trailer plays opens the title — never a sound toggle. On the featured row the card
          rises into the title head, so its trailer is stopped first and the title opens with no trailer.
          On a standard row the trailer plays on in the top-right backdrop and is handed to the title's
@@ -1908,10 +1961,12 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       style={{ ['--p' as string]: `${p}px` }}
       onKeyDown={onKeyDown}
       onKeyUp={onKeyUp}
-      onFocus={() => { document.body.classList.toggle('pv-deep', st.current.row > 0); reveal(); apply(); }}
+      onFocus={() => { document.body.classList.toggle('pv-deep', st.current.row > 0); reveal(); armTrailer(); apply(); }}
       /* The key that took the remote out (Left into the rail, Up into the bar) is let go out there: its
          keyup never comes here, so it is let go here, or the next press of it reads as a hold. */
       onBlur={() => {
+        autoAt.current = 0;
+        if (waiting.current) stopTrailer();
         const h = held.current;
         if (!h.key) return;
         h.key = '';

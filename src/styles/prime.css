@@ -348,9 +348,8 @@ body.pv-page .tv-det-art img { object-position: center top; }
 .pv-ring.is-big { top: calc(245 * var(--p)); width: calc(1038 * var(--p)); height: calc(590 * var(--p)); will-change: opacity; }
 .pv:focus .pv-ring.is-off, .pv-ring.is-off { opacity: 0; }
 
-/* ---- HOLD-OK TRAILER (PrimeTest) --------------------------------------------------------------
-   A trailer the viewer starts with a hold of OK — never autoplay (the user's call, so nothing on this
-   page decodes a video unasked). One <video> (useVideoTrailer) mounts into `.pv-trailer-slot`, which
+/* ---- THE TRAILER (PrimeTest) -------------------------------------------------------------------
+   Starts by itself once the remote has rested on a title (TRAILER_AUTO_MS), or on a hold of OK. One <video> (useVideoTrailer) mounts into `.pv-trailer-slot`, which
    PrimeTest sizes and places over the active surface: the top-right backdrop for a standard row, the
    featured card for the featured row. It sits in `.pv`, above the stills; the still underneath simply
    shows through until the picture has started (the engine adds `.on` to the video), so there is no
@@ -443,4 +442,5 @@ body.pv-page .tv-det-art img { object-position: center top; }
 /* MY SPACE (kind 'myspace'): the My List row on black — no picture behind it, no title panel (the user, Nov 9).
    Hidden, not removed, and only while no title is open: OK measures the panel to place the title screen's
    column (--pv-head-x), the panel becomes its words, and the picture box becomes its picture. */
-body:not(.pv-titled) .pv.is-myspace :is(.pv-row-art, .pv-trailer-slot, .pv-art-fade, .pv-info) { visibility: hidden; }
+/* (Not the card's own trailer slot: hidden, its trailer would be sound with no picture.) */
+body:not(.pv-titled) .pv.is-myspace :is(.pv-row-art, .pv-trailer-slot:not(.is-feat), .pv-art-fade, .pv-info) { visibility: hidden; }
