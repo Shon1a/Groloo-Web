@@ -221,8 +221,8 @@
       linear-gradient(270deg,rgba(0,0,0,.72) 0%,rgba(0,0,0,.28) 36%,rgba(0,0,0,0) 58%),
       linear-gradient(0deg,rgba(0,0,0,.78) 0%,rgba(0,0,0,.26) 32%,rgba(0,0,0,0) 54%)}
 
-  /* THE WORDS arrive one after another from the picture's side — wordmark, then the facts under it,
-     then the callouts — and drift a little against the picture while they hold. On the way out they
+  /* THE WORDS arrive one after another from the picture's side — wordmark, then the facts under it
+     — and drift a little against the picture while they hold. On the way out they
      go first, so the picture fades to black on its own. */
   .pp-slide-copy{position:absolute;bottom:calc(var(--ppy) + 7.4*var(--u));display:flex;flex-direction:column;
     gap:calc(1.2*var(--u));max-width:calc(44*var(--u));animation:ppDrift var(--pan,9s) linear both;
@@ -233,11 +233,6 @@
   .pp-slide.side-r .pp-slide-copy{right:calc(var(--ppx) + 5.2*var(--u));align-items:flex-end;text-align:right}
   .pp-slide-name{animation:ppIn 1s cubic-bezier(.2,.8,.2,1) .45s backwards}
   .pp-slide-facts{animation:ppIn .9s cubic-bezier(.2,.8,.2,1) .95s backwards}
-  .pp-slide-chips .gl-chip{animation:ppIn .8s cubic-bezier(.2,.8,.2,1) 1.4s backwards}
-  .pp-slide-chips .gl-chip:nth-child(2){animation-delay:1.58s}
-  /* the icons play as their tab lands (glance.css moves, pushed back to the tab's arrival) */
-  .pp-slide-chips.gl-run .gl-ic [class*="m-"]{animation-delay:1.5s}
-  .pp-slide-chips.gl-run .gl-chip:nth-child(2) .gl-ic [class*="m-"]{animation-delay:1.68s}
   @keyframes ppIn{from{opacity:0;transform:translate3d(var(--in),0,0)}}
   /* A computer also gets a focus pull on the wordmark — out of a soft blur into sharpness. */
   .pp-root.web .pp-slide-name{animation-name:ppInFocus}
@@ -246,14 +241,14 @@
     object-fit:contain;object-position:left bottom;filter:drop-shadow(0 3px 16px rgba(0,0,0,.6))}
   .pp-slide.side-r .pp-slide-logo{object-position:right bottom;margin-left:auto}
   .pp-slide-title{font-size:calc(4.4*var(--u));font-weight:800;line-height:1.05;letter-spacing:-.015em;text-shadow:0 3px 18px rgba(0,0,0,.55)}
-  .pp-slide-facts{display:flex;flex-wrap:wrap;align-items:center;gap:.35em 1.1em;font-size:calc(max(13px,1.6*var(--u)));
-    font-weight:600;color:#fff;text-shadow:0 1px 10px rgba(0,0,0,.6)}
+  /* The line of facts, as on every title page (tv.css `.pv-meta`), in its own em: this sheet is the web's too. */
+  .pp-slide-facts{display:flex;align-items:center;gap:0 1.17em;font-size:calc(max(13px,1.6*var(--u)));line-height:1.5;
+    white-space:nowrap;color:rgb(179,179,179);text-shadow:0 1px 3px rgba(0,0,0,.7),0 1px 12px rgba(0,0,0,.7)}
+  .pp-slide-facts .is-match{color:#46d369;font-weight:700}
+  .pp-slide-facts .is-genre{color:rgb(241,241,241)}
+  .pp-slide-facts .is-age{font-size:.833em;line-height:1.8;padding:0 .5em;border-radius:.3em;background:rgb(51,55,61);
+    color:#fff;font-weight:700;text-shadow:none}
   .pp-slide.side-r .pp-slide-facts{justify-content:flex-end}
-  .pp-slide-facts span+span::before{content:'';display:inline-block;width:5px;height:5px;border-radius:50%;
-    background:rgba(255,255,255,.6);margin:0 1em 0 -.6em;vertical-align:middle}
-  .pp-slide-chips{font-size:calc(max(13px,1.3*var(--u)));margin-top:calc(.3*var(--u))}
-  .pp-slide.side-l .pp-slide-chips{padding-left:calc(.4*var(--u))}
-  .pp-slide.side-r .pp-slide-chips{justify-content:flex-end}
 
   /* ==== THE SCREENSAVER (IdleSlideshow) ========================================================
      The same slideshow, over everything, after ten idle minutes. It borrows post-play's canvas from
@@ -308,7 +303,6 @@
     .pp-slide.side-l .pp-slide-copy{left:6vw}
     .pp-slide.side-r .pp-slide-copy{right:6vw}
     .pp-slide-logo{max-width:70vw;max-height:26vw}
-    .pp-slide-facts{font-size:14px}
-    .pp-slide-chips{font-size:13px}
+    .pp-slide-facts{font-size:14px;flex-wrap:wrap}
     .pp-close{top:calc(env(safe-area-inset-top,0px) + 3vw);right:3vw}
   }

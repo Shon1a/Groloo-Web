@@ -43,12 +43,18 @@ export function slideArt(it: SpotItem | undefined): string {
 }
 
 /** Fetch AND decode a picture before the slide that shows it — at full-screen sizes the decode is the
- *  slow half on a television, and a slide must never fade up empty. Settles either way. */
-export function warmPicture(url: string): Promise<void> {
-  if (!url) return Promise.resolve();
-  const im = new Image();
-  im.decoding = 'async';
-  im.src = url;
-  if (typeof im.decode === 'function') return im.decode().catch(() => {});
-  return new Promise<void>((done) => { im.onload = () => done(); im.onerror = () => done(); });
+ *  slow half on a television, and a slide must never fade up empty. Null when it will not load. */
+export function loadPicture(url: string): Promise<HTMLImageElement | null> {
+  if (!url) return Promise.resolve(null);
+  return new Promise((done) => {
+    const im = new Image();
+    im.decoding = 'async';
+    im.onerror = () => done(null);
+    im.onload = () => {
+      // Loaded is enough: some engines refuse to `decode()` an SVG they draw perfectly well.
+      if (typeof im.decode === 'function') im.decode().catch(() => {}).then(() => done(im));
+      else done(im);
+    };
+    im.src = url;
+  });
 }

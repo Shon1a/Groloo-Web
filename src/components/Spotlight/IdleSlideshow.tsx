@@ -5,7 +5,7 @@ import { registerBackHandler, BACK_LAYER } from '../../lib/tvKeys';
 import { openItem, useModal } from '../../stores/modal';
 import { usePlayer } from '../../stores/player';
 import SlideShow, { type SlidesApi } from './SlideShow';
-import { slideArt, warmPicture } from './slideArt';
+import { useSlidePrep } from './slidePrep';
 import { useMoreList, type SpotItem } from './spotData';
 
 const IS_TV = import.meta.env.MODE === 'tv';
@@ -18,7 +18,7 @@ const IS_TV = import.meta.env.MODE === 'tv';
  * anime in turn, in a random order drawn afresh each time (useMoreList).
  *
  * IT ONLY COMES UP READY. Mounted when the clock runs out, it stays invisible — and lets every press
- * through — until its titles are dressed and the first picture is decoded; then black fades in over
+ * through — until its titles are dressed and the first slide is put together; then black fades in over
  * the screen with that picture already rising out of it. Nothing to show (offline, a home screen that
  * never loaded) and it quietly stands down: the clock simply starts again. */
 
@@ -26,8 +26,6 @@ const IS_TV = import.meta.env.MODE === 'tv';
 const MIN_SLIDES = 3;
 /** How long the titles may take to arrive before the screen is left alone. */
 const GIVE_UP_MS = 20000;
-/** How long the first picture may take before the curtain rises without it. */
-const PICTURE_PATIENCE = 6000;
 const NONE = new Set<string>();
 
 export default function IdleSlideshow({ leaving }: { leaving: boolean }) {
@@ -47,15 +45,15 @@ export default function IdleSlideshow({ leaving }: { leaving: boolean }) {
     return () => window.clearTimeout(id);
   }, [list]);
 
+  // The first slide put together (slidePrep has its own patience), then the curtain.
+  const prepare = useSlidePrep();
   const [pictured, setPictured] = useState(false);
   useEffect(() => {
     if (!list) return;
     let alive = true;
-    const go = () => { if (alive) setPictured(true); };
-    void warmPicture(slideArt(list[0])).then(go);
-    const id = window.setTimeout(go, PICTURE_PATIENCE);
-    return () => { alive = false; window.clearTimeout(id); };
-  }, [list]);
+    void prepare(list[0]).ready.then(() => { if (alive) setPictured(true); });
+    return () => { alive = false; };
+  }, [list, prepare]);
 
   const up = !!list && pictured;
   useEffect(() => { if (up) markShown(); }, [up]);

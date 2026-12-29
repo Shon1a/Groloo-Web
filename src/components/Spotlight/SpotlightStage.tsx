@@ -11,7 +11,8 @@ import { previewDwellMs, previewsAllowed } from '../../lib/tvPreviewPolicy';
 import { useSettledGlance } from '../glance/useGlance';
 import { GlanceIcon } from '../glance/GlanceIcons';
 import SlideShow, { type SlidesApi } from './SlideShow';
-import { slideArt, warmPicture } from './slideArt';
+import { loadPicture } from './slideArt';
+import { useSlidePrep } from './slidePrep';
 import type { SpotItem } from './spotData';
 import '../../styles/spotlight.css';
 
@@ -146,12 +147,13 @@ export default function SpotlightStage(props: SpotlightStageProps) {
     if (hasSlides) setPhase('slides');
     else setAt(0);   // nothing to show after the trailers: go round them again
   }, [hasSlides]);
-  /* The slideshow's first picture, fetched and decoded while the last trailer plays: a full-screen
-   * picture is not instant, and the first slide fades up the moment the trailers hand over. */
-  const firstSlide = hasSlides ? slideArt(more[0]) : '';
+  /* The slideshow's first slide, put together while the last trailer plays: a full-screen picture is not
+   * instant, and the first slide fades up the moment the trailers hand over. */
+  const prepare = useSlidePrep();
+  const firstSlide = hasSlides ? more[0] : undefined;
   useEffect(() => {
-    if (phase === 'trailers' && firstSlide && at === spot.length - 1) void warmPicture(firstSlide);
-  }, [phase, firstSlide, at, spot.length]);
+    if (phase === 'trailers' && firstSlide && at === spot.length - 1) prepare(firstSlide);
+  }, [phase, firstSlide, at, spot.length, prepare]);
 
   /** The viewer pressed something: the screen stops moving on by itself until they leave it be. */
   const touch = useCallback(() => { lastTouch.current = performance.now(); setHeld(true); }, []);
@@ -395,7 +397,7 @@ function TrailerScreen(p: {
   /* The pictures either side of the selection, fetched ahead: a cut to a picture still downloading is a cut
    * to black. Once the box has landed, not under its glide. */
   useEffect(() => afterMotion(() => {
-    for (const it of [spot[at - 1], spot[at + 1]]) if (it) void warmPicture(art(it, 'w1280'));
+    for (const it of [spot[at - 1], spot[at + 1]]) if (it) void loadPicture(art(it, 'w1280'));
   }), [at, spot]);
 
   /* Moving on by itself. After the last title, the same fade hands over to the slideshow. */

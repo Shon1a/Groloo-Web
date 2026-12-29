@@ -1,10 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useGenre, useLang, useT } from '../../i18n/i18n';
-import { rasterLogo } from '../../lib/img';
-import { dayText } from '../../lib/glance';
-import { GlanceChips } from '../glance/Glance';
-import { useSettledGlance } from '../glance/useGlance';
-import { slideArt, warmPicture } from './slideArt';
+import { ageOf, known, matchOf, runOf } from '../../lib/pvFacts';
+import { useSlidePrep, type SlidePrep } from './slidePrep';
 import type { SpotItem } from './spotData';
 import '../../styles/spotlight.css';
 
@@ -25,7 +22,7 @@ const reduceMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduc
 /* ---- THE SLIDESHOW ------------------------------------------------------------------------------
  *
  * Post-play's second screen, and the screensaver (IdleSlideshow). One title at a time, the whole
- * screen: the picture, its wordmark, one line of facts, its callouts. No row, no buttons, no dots.
+ * screen: the picture, its wordmark, one line of facts. No row, no buttons, no dots.
  *
  * THE MOVE between two slides is through black: the words go first, then the picture fades out, then
  * the next fades up already drifting. THE DRIFT is the parallax: the picture is oversized and pans
@@ -34,8 +31,12 @@ const reduceMotion = () => !!window.matchMedia?.('(prefers-reduced-motion: reduc
  * soft light crosses the frame faster still (web only; a moving full-screen layer is not a cost to
  * ask of a television). Everything moves by transform and opacity: the compositor's work.
  *
- * One slide element at a time, keyed by its place in the list, so every arrival replays its entrance
- * from the first frame. */
+ * NOTHING GOES UP UNFINISHED: each slide is put together first (slidePrep). By itself the show leaves a
+ * slide only once the next is ready; a press leaves at once, and the black between the two lasts until
+ * the one it asked for is.
+ *
+ * One slide element at a time, keyed by the turn, so every arrival replays its entrance from the first
+ * frame. */
 export default function SlideShow(p: {
   items: SpotItem[];
   held: boolean;
@@ -48,48 +49,84 @@ export default function SlideShow(p: {
   onOpen?: (it: SpotItem) => void;
   onApi?: (api: SlidesApi | null) => void;
 }) {
-  const { items, held, onOpen } = p;
+  const { held, onOpen } = p;
+  /* THE ORDER IS THE ONE IT STARTED IN. A refetch, or the film just finished joining what the viewer has
+   * seen, re-made the list under a running show, and swapped the slide on screen for another. */
+  const [started] = useState(p.items);
+  const items = useMemo(() => {
+    const now = new Map(p.items.map((it) => [keyOf(it), it]));
+    return started.map((it) => now.get(keyOf(it)) ?? it);
+  }, [p.items, started]);
   const n = items.length;
-  const [shown, setShown] = useState(0);
+  const prepare = useSlidePrep();
+  /** The slide up: as it was when it went up, whatever arrives for the title later. */
+  const [up, setUp] = useState<{ at: number; turn: number; item: SpotItem; prep: SlidePrep } | null>(null);
   const [leaving, setLeaving] = useState(false);
-  const shownRef = useRef(0);
-  shownRef.current = shown;
+  const shown = up?.at ?? 0;
   const target = useRef(0);
-  const leavingRef = useRef(false);
+  /** 'up' a slide is on screen; 'out' it is fading; 'black' waiting for the next to be ready. */
+  const stage = useRef<'up' | 'out' | 'black'>('black');
   const timer = useRef(0);
+  /** Counts what was asked for, so an answer for a slide the presses have passed is dropped. */
+  const asked = useRef(0);
+
+  const latest = useRef({ items, prepare });
+  latest.current = { items, prepare };
+  const arrive = useCallback(() => {
+    stage.current = 'black';
+    const mine = ++asked.current;
+    const at = target.current;
+    const item = latest.current.items[at];
+    if (!item) return;
+    const prep = latest.current.prepare(item);
+    void prep.soon().then(() => {
+      if (mine !== asked.current) return;
+      stage.current = 'up';
+      setUp((was) => ({ at, item, prep, turn: (was?.turn ?? -1) + 1 }));
+      setLeaving(false);
+    });
+  }, []);
+  // The first slide.
+  useEffect(() => {
+    arrive();
+    const count = asked;
+    return () => { count.current++; window.clearTimeout(timer.current); };
+  }, [arrive]);
 
   /* A press during the fade-out moves where it is going, not what is fading: the next slide up is
    * wherever the presses have got to by the time the screen is black. */
   const step = useCallback((d: 1 | -1) => {
     if (n < 2) return;
-    target.current = ((leavingRef.current ? target.current : shownRef.current) + d + n) % n;
-    if (leavingRef.current) return;
-    leavingRef.current = true;
+    target.current = (target.current + d + n) % n;
+    if (stage.current === 'black') { arrive(); return; }
+    const { items: list, prepare: prep } = latest.current;
+    prep(list[target.current]);   // under way while this one fades
+    if (stage.current === 'out') return;
+    stage.current = 'out';
     setLeaving(true);
-    timer.current = window.setTimeout(() => {
-      leavingRef.current = false;
-      setShown(target.current);
-      setLeaving(false);
-    }, reduceMotion() ? 1 : SLIDE_OUT_MS);
-  }, [n]);
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+    timer.current = window.setTimeout(arrive, reduceMotion() ? 1 : SLIDE_OUT_MS);
+  }, [n, arrive]);
+
+  // The next slide, put together while this one holds.
+  useEffect(() => {
+    if (up && n > 1) prepare(items[(up.at + 1) % n]);
+  }, [up, items, n, prepare]);
 
   // On by itself, one slide every few seconds, while nobody is pressing anything.
   useEffect(() => {
-    if (held || n < 2 || leaving) return;
-    const id = window.setTimeout(() => step(1), SLIDE_HOLD_MS);
-    return () => window.clearTimeout(id);
-  }, [shown, held, n, leaving, step]);
-
-  // The next picture, fetched and decoded while this one holds.
-  useEffect(() => {
-    void warmPicture(slideArt(items[(shown + 1) % (n || 1)]));
-  }, [shown, items, n]);
+    if (held || !up || n < 2 || leaving) return;
+    let alive = true;
+    const id = window.setTimeout(() => {
+      const { items: list, prepare: prep } = latest.current;
+      void prep(list[(up.at + 1) % n]).ready.then(() => { if (alive) step(1); });
+    }, SLIDE_HOLD_MS);
+    return () => { alive = false; window.clearTimeout(id); };
+  }, [up, held, n, leaving, step]);
 
   const { onApi } = p;
   useEffect(() => {
     if (!onApi) return;
-    onApi({ step, current: () => items[leavingRef.current ? target.current : shownRef.current] });
+    onApi({ step, current: () => items[target.current] });
     return () => onApi(null);
   }, [onApi, step, items]);
 
@@ -103,65 +140,47 @@ export default function SlideShow(p: {
       aria-roledescription="slideshow"
       aria-label={it?.title || ''}
       onFocus={p.onFocus}
-      onClick={onOpen ? () => { const cur = items[shownRef.current]; if (cur) onOpen(cur); } : undefined}
+      onClick={onOpen ? () => { const cur = items[target.current]; if (cur) onOpen(cur); } : undefined}
       style={{ ['--pan' as string]: `${SLIDE_PAN_MS}ms`, ['--fadein' as string]: `${SLIDE_IN_MS}ms` }}
     >
-      {it && <Slide key={`${shown}:${keyOf(it)}`} item={it} side={shown % 2 === 0 ? 'l' : 'r'} />}
+      {up && <Slide key={up.turn} item={up.item} prep={up.prep} side={up.turn % 2 === 0 ? 'l' : 'r'} />}
     </div>
   );
 }
 
-/** One slide: the drifting picture, its wordmark, rating · release date · genre, and its callouts. */
-function Slide({ item, side }: { item: SpotItem; side: 'l' | 'r' }) {
+/** One slide: the drifting picture, its wordmark, and the line of facts every title page has:
+ *  72% Match   Music   2026   1h 45m   [18+] */
+function Slide({ item, prep, side }: { item: SpotItem; prep: SlidePrep; side: 'l' | 'r' }) {
   const genre = useGenre();
   const t = useT();
   const { lang } = useLang();
-  const [logoBad, setLogoBad] = useState(false);
-  const glance = useSettledGlance({
-    item,
-    meta: { airing: item.airing, released: item.released, imdb: item.imdb, genre: item.genres, seasons: item.seasons },
-    awards: !!item.imdb,
-  }, keyOf(item));
-  const logo = rasterLogo(String(item.titleLogo || item.logo || ''), 'w500');
+  // Read once: a slide does not change while it is up.
+  const [{ art, logo, meta }] = useState(() => ({ ...prep }));
+  const seasons = item.type === 'movie' ? 0 : meta?.seasons ?? item.seasons ?? 0;
   const facts = [
-    item.rating ? `★ ${Number(item.rating).toFixed(1)}` : '',
-    releaseText(item, lang, t),
-    genre((item.genres && item.genres[0]) || item.genre || ''),
-  ].filter(Boolean);
+    ['match', matchOf(t, item.rating ?? meta?.rating)],
+    ['genre', genre(known(item.genres?.[0] || item.genre || meta?.genre?.[0]))],
+    ['year', known(item.year || meta?.year)],
+    ['run', seasons && lang !== 'en'
+      ? (seasons === 1 ? t('modal.season_one') : t('modal.seasons_count', { n: seasons }))
+      : runOf(item, meta)],
+    ['age', ageOf(item, meta)],
+  ].filter(([, text]) => text);
   return (
     <div className={`pp-slide side-${side}`}>
       <div className="pp-slide-pan">
-        <img className="pp-slide-art" src={slideArt(item) || undefined} alt="" decoding="async" />
+        <img className="pp-slide-art" src={art || undefined} alt="" decoding="async" />
       </div>
       {!IS_TV && <div className="pp-slide-light" aria-hidden="true" />}
       <div className="pp-slide-shade" aria-hidden="true" />
       <div className="pp-slide-copy">
         <div className="pp-slide-name">
-          {logo && !logoBad
-            ? <img className="pp-slide-logo" src={logo} alt={item.title || ''} onError={() => setLogoBad(true)} />
+          {logo
+            ? <img className="pp-slide-logo" src={logo} alt={item.title || ''} decoding="sync" />
             : <div className="pp-slide-title">{item.title}</div>}
         </div>
-        {facts.length > 0 && <div className="pp-slide-facts">{facts.map((f, i) => <span key={i}>{f}</span>)}</div>}
-        <GlanceChips callouts={glance} max={2} className="pp-slide-chips gl-run" rise={false} />
+        {facts.length > 0 && <div className="pp-slide-facts">{facts.map(([k, text]) => <span key={k} className={`is-${k}`}>{text}</span>)}</div>}
       </div>
     </div>
   );
-}
-
-/* THE RELEASE DATE AS A VIEWER READS IT: "Coming Oct 24" for a title not out yet, the full date for one
- * out this year, the year for anything older — a 1999 film's exact day is noise. */
-function releaseText(item: SpotItem, lang: string, t: (k: string, v?: Record<string, string | number>) => string): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(item.released || '');
-  const year = item.year && item.year !== '—' ? String(item.year) : '';
-  if (!m) return year;
-  const d = new Date(+m[1], +m[2] - 1, +m[3]);
-  const now = new Date();
-  try {
-    const sameYear = d.getFullYear() === now.getFullYear();
-    if (d > now) {
-      return t('glance.coming', { when: dayText(d, lang, sameYear ? 'monthDay' : 'monthDayYear') });
-    }
-    if (sameYear) return dayText(d, lang, 'monthDayYear');
-  } catch { /* an engine without Intl dates: fall back to the year */ }
-  return m[1];
 }
