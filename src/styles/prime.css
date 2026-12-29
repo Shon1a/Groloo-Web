@@ -259,6 +259,8 @@ body.pv-page .tv-det-art img { object-position: center top; }
   background: #33373d;
 }
 .pv-tile > * { grid-area: 1 / 1; }
+/* Far along its row from the remote: its place is kept, nothing is drawn (PrimeTest's letGo). */
+.pv-tile.is-far { visibility: hidden; }
 .pv-tile-art { display: block; width: 100%; height: 100%; border-radius: inherit; }
 .pv-tag {
   justify-self: end; align-self: start;

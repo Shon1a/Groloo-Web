@@ -45,6 +45,16 @@ export function continueRefs(history: WatchEntry[]) {
   return history.slice(0, 40).map(refOf).filter(Boolean);
 }
 
+/* A ROW GOES ON as it is walked (/api/rows/more): the titles after `from`, an index the server hands back
+ * as `next`. `done`: there are no more. */
+export type MoreTitles = { items: MediaItem[]; next: number; done: boolean };
+export function fetchMoreTitles(kind: PageKind, row: string, lang: string, from: number, history: WatchEntry[]): Promise<MoreTitles> {
+  const q = new URLSearchParams({ page: kind, row, lang, from: String(from) });
+  if (IS_TV) q.set('logos', '1');
+  if (row === 'because') q.set('history', history.map(refOf).filter(Boolean).slice(0, 12).join(','));
+  return api<MoreTitles>(`/api/rows/more?${q}`);
+}
+
 export function usePageRows(kind: PageKind, enabled = true) {
   const { lang } = useLang();
   const t = useT();

@@ -1,14 +1,16 @@
 import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useMetaOf, useWarmDetail, useImdbTrailer, usePrefetchImdbTrailer } from '../lib/queries';
-import { usePageRows } from '../lib/pageRows';
+import { continueRefs, fetchMoreTitles, usePageRows, type MoreTitles } from '../lib/pageRows';
+import { picBytes, wantPics } from '../lib/tilePics';
+import { useHistory } from '../stores/history';
 import { previewDwellMs } from '../lib/tvPreviewPolicy';
 import { useBootDone } from '../lib/bootGate';
 import { trailerLog } from '../lib/trailerLog';
 import { noteTrailerLoad, trailerCeilingPx } from '../lib/trailerSpeed';
 import { INTRO_SKIP, useVideoTrailer } from '../components/DetailModal/useVideoTrailer';
 import { useSettings } from '../stores/settings';
-import { useT } from '../i18n/i18n';
+import { useLang, useT } from '../i18n/i18n';
 import { imgW } from '../lib/img';
 import { barItemHere, openRail, setPageEntry, setPageToBar } from '../lib/tvBar';
 import { bootRowsStaged } from '../lib/bootGate';
@@ -65,8 +67,10 @@ import '../styles/prime.css';
  * anything moves. */
 
 /* `resume`: Continue Watching's watched fraction per item (0-1), drawn as a bar on the tile. */
-type PvRow = { key: string; title: string; items: MediaItem[]; feat?: boolean; resume?: number[] };
+type PvRow = { key: string; title: string; items: MediaItem[]; feat?: boolean; resume?: number[]; all: MediaItem[] };
 
+/* `items` is what is on the page, `all` what is known of the row: it starts ROW_CAP long and goes on as it
+   is walked (A ROW GOES ON, below). */
 /* x is where the focused tile starts. */
 const TILE = { w: 384, h: 216, pitch: 416, x: 144 };
 /* The featured row's posters (TILE wide) and its card are this tall; prime.css places them. */
@@ -78,8 +82,21 @@ const FOCUS_BOTTOM = 828;
 /* Items kept per row. 14 (was 20): each row's `.pv-strip` is a promoted compositor layer as wide as its
    tiles, and on a weak TV GPU the full set of full-width strips exceeds GPU memory and gets evicted then
    re-uploaded mid-move — dropped frames a desktop can't reproduce. 14 tiles ~= 5936px strips (~30% less
-   backing per row). The server sends up to 20 (the Top 10 exactly 10). Raise toward 20 if a stronger set wants deeper rows. */
+   backing per row). This is where a row STARTS: only a row that is walked
+   gets longer, and its tiles far from the remote are hidden, so the strips together never hold much more. */
 const ROW_CAP = 14;
+/* A row goes on by ROW_GROW titles when the remote is ROW_NEAR_END from its end — two seconds of a held
+   key — up to ROW_MAX. The server is asked for the next ones while this many are still in hand. */
+const ROW_GROW = 10;
+const ROW_NEAR_END = 9;
+const ROW_IN_HAND = 14;
+const ROW_MAX = 100;
+/* Pictures kept drawn along a row, either side of its focus. */
+const KEEP_BEHIND = 10;
+const KEEP_AHEAD = 20;
+/* What is drawn while the remote moves: rows this near the focus, this many tiles a frame. */
+const NEAR_ROWS = 2;
+const MOVING_DRAWS = 2;
 /* THE PAGE IS MOUNTED A FEW ROWS AT A TIME, not all in one commit (see the build effect below). The full
    row list is known at once; only how many rows are in the DOM grows. BUILD_FIRST is the first screen's
    rows, mounted together so the reveal never shows the page a row short (it checks rows 0 and 1); then
@@ -505,7 +522,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const cw = useContinueItems();
   const [cwItems, setCwItems] = useState<MediaItem[] | null>(kind === 'prime' ? null : []);
   useEffect(() => {
-    if (cwItems === null && cw.ready) setCwItems(cw.tvItems.slice(0, ROW_CAP));
+    if (cwItems === null && cw.ready) setCwItems(cw.tvItems.slice(0, ROW_MAX));
   }, [cwItems, cw.ready, cw.tvItems]);
   /* MY SPACE's one row, My List, in the featured row's form (the user's call, Nov 9). Taken once its art has
      answered and frozen like Continue Watching's: the imperative draw keys on a title's place in the row,
@@ -524,9 +541,9 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
      computed here at once (cheap — it is plain data), but only `builtCount` of its rows are rendered, and
      that count grows a row per frame (the build effect below), so the main thread is never held for one
      long task. The shapes glide over it on the compositor the whole time. */
-  const allRows = useMemo(() => {
+  const baseRows = useMemo(() => {
     const out: PvRow[] = [];
-    const push = (key: string, title: string, items: MediaItem[], feat = false) => { if (items.length) out.push({ key, title, items, feat }); };
+    const push = (key: string, title: string, items: MediaItem[], feat = false) => { if (items.length) out.push({ key, title, items: items.slice(0, ROW_CAP), all: items, feat }); };
 
     if (kind === 'myspace') {
       if (mlItems) push('mylist', t('myspace.my_list'), mlItems, true);
@@ -540,7 +557,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     if (!page.ready) return out;
     if (kind === 'prime') {
       if (!cwItems) return out;
-      if (cwItems.length) out.push({ key: 'continue', title: t('sec.continue'), items: cwItems, resume: cwItems.map((m) => cw.resumeOf(m)?.pct ?? 0) });
+      if (cwItems.length) out.push({ key: 'continue', title: t('sec.continue'), items: cwItems.slice(0, ROW_CAP), all: cwItems, resume: cwItems.map((m) => cw.resumeOf(m)?.pct ?? 0) });
     }
     /* No Because You Watched (signed out, no history): the page's second row takes the featured card in
        its place, so every page keeps the card at the same spot (e.g. Trending under What's new) — counted
@@ -549,10 +566,64 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     page.rows.forEach((r) => {
       const feat = r.style === 'featured' || (!hasFeat && out.length === 1);
       // A featured card shows the poster; a tile row, the backdrop.
-      push(r.key, r.title, r.items.filter((m) => (feat ? m.poster : m.backdrop)).slice(0, ROW_CAP), feat);
+      push(r.key, r.title, r.items.filter((m) => (feat ? m.poster : m.backdrop)), feat);
     });
     return out;
   }, [page.ready, page.rows, t, kind, cwItems, cw.resumeOf, mlItems]);
+  /* A ROW GOES ON (the user's call, Dec 29): nearing its end, more of it is put on — first what the server
+     sent and the page held back, then what it is asked for (/api/rows/more). `more` is what has come for
+     each row, `length` how long each is now; a row that has not grown keeps its object, so growing one
+     renders one. */
+  const { lang } = useLang();
+  const history = useHistory((h) => h.history);
+  const more = useRef(new Map<string, { items: MediaItem[]; next: number; done: boolean; busy: boolean; failed: number }>());
+  const [lengths, setLengths] = useState<Record<string, number>>({});
+  const grownRows = useRef(new Map<string, { base: PvRow; n: number; row: PvRow }>());
+  const allRows = useMemo(() => baseRows.map((base) => {
+    const n = lengths[base.key] ?? 0;
+    if (n <= base.items.length) return base;
+    const had = grownRows.current.get(base.key);
+    if (had && had.base === base && had.n === n) return had.row;
+    const row = { ...base, items: [...base.all, ...(more.current.get(base.key)?.items ?? [])].slice(0, n) };
+    grownRows.current.set(base.key, { base, n, row });
+    return row;
+  }), [baseRows, lengths]);
+  const growRow = (row: PvRow, col: number) => {
+    const left = row.items.length - 1 - col;
+    if (left > ROW_NEAR_END || row.items.length >= ROW_MAX) return;
+    const local = row.key === 'continue' || row.key === 'mylist';
+    const m = more.current.get(row.key) ?? { items: [], next: 0, done: local, busy: false, failed: 0 };
+    more.current.set(row.key, m);
+    const known = row.all.length + m.items.length;
+    if (known > row.items.length) {
+      const n = Math.min(row.items.length + ROW_GROW, known, ROW_MAX);
+      startTransition(() => setLengths((l) => ((l[row.key] ?? 0) >= n ? l : { ...l, [row.key]: n })));
+    }
+    if (m.done || m.busy || known >= ROW_MAX || known - row.items.length > ROW_IN_HAND) return;
+    m.busy = true;
+    const pageKind = kind === 'prime' || kind === 'myspace' ? 'home' : kind;
+    fetchMoreTitles(pageKind, row.key, lang, m.next, history).then((got: MoreTitles) => {
+      /* No title twice on a page: not one that is in any row, nor on Home in Continue Watching. */
+      const keyOf = (type: string | undefined, id: string | number) => `${type === 'tv' || type === 'series' ? 'tv' : 'movie'}/${id}`;
+      const has = new Set(kind === 'prime' ? continueRefs(history) : []);
+      for (const b of baseRows) for (const it of b.all) has.add(keyOf(it.type, it.id));
+      more.current.forEach((x) => x.items.forEach((it) => has.add(keyOf(it.type, it.id))));
+      for (const it of got.items) {
+        const k = keyOf(it.type, it.id);
+        if (has.has(k) || (it.imdb && has.has(keyOf(it.type, it.imdb))) || !(row.feat ? it.poster : it.backdrop)) continue;
+        has.add(k);
+        m.items.push(it);
+      }
+      m.done = got.done || got.next <= m.next;
+      m.next = got.next;
+      m.failed = 0;
+    }).catch(() => {
+      m.failed += 1;
+      if (m.failed >= 3) m.done = true;            // a server without it, or no network: the row ends here
+    }).finally(() => { m.busy = false; nearEnd.current(); });
+  };
+  /* Looks at the row the remote is on, as it is when called. */
+  const nearEnd = useRef(() => {});
   /* 0 until a frame after the first paint (the shapes are on screen first, as the whole build used to
      wait); then the first screen's rows together, then one more each frame. A press does not race this:
      the remote is in the bar until the page shows itself, which waits for the first screen's pictures —
@@ -609,6 +680,9 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
 
   const [p] = useState(() => window.innerWidth / 1920);
 
+  /* Tells the picture loader the remote has moved (THE ROWS' PICTURES). */
+  const wakePics = useRef(() => {});
+
   const rootRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const ringRefs = useRef<(HTMLDivElement | null)[]>([null, null]);
@@ -618,6 +692,10 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const setRowEl = useCallback((i: number, el: HTMLDivElement | null) => { rowEls.current[i] = el; }, []);
 
   const st = useRef({ row: 0, cols: [] as number[] });
+  nearEnd.current = () => {
+    const row = rows[st.current.row];
+    if (row) growRow(row, st.current.cols[st.current.row] ?? 0);
+  };
   /* What is on screen now, to tell what a press changed. */
   const shown = useRef({ row: -1, col: -1, key: '', item: null as MediaItem | null });
   const timers = useRef({ text: 0, write: 0, rest: 0, artOut: 0, artIn: 0, away: 0, ring: 0, skel: 0, land: 0, hand: 0, build: 0 });
@@ -1236,6 +1314,8 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
        the opening rest and never adds its uploads to the entrance fade. */
     if (revealed.current && featAt >= 0 && s.row !== was.row && Math.abs(s.row - featAt) <= 1) warmFeatured();
     shown.current = { row: s.row, col, key: `${row.key}:${col}`, item };
+    wakePics.current();
+    nearEnd.current();
 
     /* Once everything has stopped moving, the title the remote rests on gets its title screen ready
        (detail, backdrop, wordmark) — so OK opens it at once, on the picture already here — and the
@@ -1302,16 +1382,16 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   /* The title screen opened from here draws the panel at this page's scale (prime.css). */
   useEffect(() => { document.body.style.setProperty('--p', `${p}px`); }, [p]);
 
-  /* ---- THE ROWS' PICTURES ARRIVE ONLY WHILE THE REMOTE IS STILL ----
-     A picture arriving costs its strip a paint, a decode and a raster. They used to be put on whole
-     rows at once the moment the remote rested, so a run to the bottom set off two hundred of them, and
-     they landed in the run back up (measured: ~210 decodes, ~730ms of decoding and a 44ms main-thread
-     task inside that move; now none, and 3ms). Nothing is fetched or put on a tile while anything
-     moves. Once the remote has been still SETTLE_MS they come nearest first — what is on screen at the
-     focus, then the rows below and above, then further along — a few at a time, each tile taking its
-     picture only once it is decoded, checking in between that the remote is still still. A press stops
-     it where it is and the next rest picks it up; a run past rows that have no pictures yet shows their
-     empty tiles, as the reference does.
+  /* ---- THE ROWS' PICTURES: DOWNLOADED AHEAD, DRAWN IN THE GAPS ----
+     Two steps, because only one of them can cost a frame.
+     DOWNLOADED (lib/tilePics) from the moment the rows are here, nearest the remote first, whatever the
+     remote does: bytes and nothing else, so no press stops them.
+     DRAWN — a decode off the main thread, then a paint into the tile's strip — while the remote is still,
+     nearest first, a group at a time. They used to be put on whole rows at once, and a run to the bottom
+     set off two hundred of them that landed in the run back up (a 44ms main-thread task inside it).
+     While it moves only what is about to be looked at is drawn: the rows by the focus, their first
+     screenful, MOVING_DRAWS a frame. Before Dec 29 nothing was, nor downloaded, and a tab walked as it
+     opened was grey all the way down.
      DECODED ONCE, AND KEPT. An <img> leaves its decoded pixels to the browser, which keeps them in a
      cache with a budget: on a TV-sized one (PC at --force-gpu-mem-discardable-limit-mb=16) the second
      walk down decoded 42 of the first walk's 78 pictures again. A tile holds its own pixels instead: the
@@ -1320,25 +1400,31 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
      (the user's call, Oct 29: once a picture is here it costs nothing). The canvas is CPU-backed
      (`willReadFrequently`), so it is painted into its strip's layer as the picture was, not made a GPU
      layer of its own. That holds ~330KB per tile at 1080p (~880KB per poster, twice over for the
-     featured row's two strips), ~140MB for the page while it is open. */
+     featured row's two strips), ~140MB for the page while it is open.
+     ONLY NEAR THE REMOTE ALONG A LONG ROW: a row goes on as it is walked, so a tile more than KEEP_BEHIND
+     back or KEEP_AHEAD on gives its pixels up, and is hidden so the strip's layer holds nothing for it.
+     Its bytes stay, so coming back draws it again before it is on screen. */
   useEffect(() => {
     if (!rows.length) return;
     let dead = false;
     let running = false;
     let cancel = () => {};
-    /* Decoded, but a press came before it could be drawn: drawn at the next rest. */
+    type Tile = { cv: HTMLCanvasElement; w: number; h: number };
+    /* Decoded, not drawn yet. */
     const ready = new Map<HTMLCanvasElement, { url: string; bmp: ImageBitmap | null }>();
-    const still = () => !dead && quietFor() >= SETTLE_MS;
-    /* The featured row's left strip shows the same posters: each is copied from its original as that
-       one is drawn, never fetched or decoded again. */
+    const still = () => quietFor() >= SETTLE_MS;
+    const frame = () => new Promise<void>((r) => { requestAnimationFrame(() => r()); });
+    /* Each row's tiles; and the featured row's left strip shows the same posters: each is copied from
+       its original as that one is drawn, never fetched or decoded again. */
     const twins = new Map<HTMLCanvasElement, HTMLCanvasElement>();
-    rowEls.current.forEach((el) => {
+    const tilesOf = rows.map((_, r) => {
+      const el = rowEls.current[r];
+      const tiles = [...(el?.querySelectorAll<HTMLCanvasElement>('.pv-strip:not(.is-twin) .pv-tile-art') ?? [])];
       const copies = el?.querySelectorAll<HTMLCanvasElement>('.pv-strip.is-twin .pv-tile-art');
-      el?.querySelectorAll<HTMLCanvasElement>('.pv-strip:not(.is-twin) .pv-tile-art').forEach((cv, c) => {
-        if (copies?.[c]) twins.set(cv, copies[c]);
-      });
+      tiles.forEach((cv, c) => { if (copies?.[c]) twins.set(cv, copies[c]); });
+      return tiles;
     });
-    const draw =(cv: HTMLCanvasElement) => {
+    const draw = (cv: HTMLCanvasElement) => {
       const got = ready.get(cv);
       ready.delete(cv);
       if (!got || got.url !== cv.dataset.src) { got?.bmp?.close(); return; }
@@ -1355,24 +1441,27 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
         twin.getContext('2d', { willReadFrequently: true })?.drawImage(cv, 0, 0);
       }
     };
-    /* The tiles still without their picture, in groups of PICS_AT_ONCE, nearest first: a group is
-       `d` rows from the focus (below before above) and `k` screenfuls along its row from where that
-       row's focus is. Each comes with the size its canvas is drawn at: the tile in real screen pixels,
-       never more than the w500 picture has. */
+    /* Each tile comes with the size its canvas is drawn at: the tile in real screen pixels, never more
+       than the w500 picture has. */
     const scale = Math.min(p * SCREEN_PX, PIC_W / TILE.w);
     const w = Math.round(TILE.w * scale);
+    const kept = (r: number, c: number) => {
+      const col = st.current.cols[r] ?? 0;
+      return c >= col - KEEP_BEHIND && c <= col + KEEP_AHEAD;
+    };
+    /* The tiles still without their picture, in groups of PICS_AT_ONCE, nearest first: a group is
+       `d` rows from the focus (below before above) and `k` screenfuls along its row from where that
+       row's focus is. */
     const plan = () => {
       const s = st.current;
-      const groups: { at: number; d: number; k: number; tiles: { cv: HTMLCanvasElement; w: number; h: number }[] }[] = [];
+      const groups: { at: number; d: number; k: number; tiles: Tile[] }[] = [];
       rows.forEach((row, r) => {
-        const tiles = rowEls.current[r]?.querySelectorAll<HTMLCanvasElement>('.pv-strip:not(.is-twin) .pv-tile-art');
-        if (!tiles) return;
         const h = Math.round(tileH(row) * scale);
         const col = s.cols[r] ?? 0;
         const d = r >= s.row ? r - s.row : s.row - r + 0.5;
-        const byK = new Map<number, { cv: HTMLCanvasElement; w: number; h: number }[]>();
-        tiles.forEach((cv, c) => {
-          if (!cv.dataset.src || cv.dataset.on === cv.dataset.src) return;
+        const byK = new Map<number, Tile[]>();
+        tilesOf[r].forEach((cv, c) => {
+          if (!cv.dataset.src || cv.dataset.on === cv.dataset.src || !kept(r, c)) return;
           const off = c < col ? col - c : Math.max(0, c - col - (PICS_AT_ONCE - 1));
           const k = Math.ceil(off / PICS_AT_ONCE);
           byK.set(k, [...(byK.get(k) ?? []), { cv, w, h }]);
@@ -1381,32 +1470,74 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       });
       /* At the same distance, what is on screen first: the row below's tiles before the focused row's
          next screenful — the first screen is whole a group sooner (the page shows itself with it). */
-      return groups.sort((a, b) => a.at - b.at || a.k - b.k || a.d - b.d).map((gr) => gr.tiles);
+      return groups.sort((a, b) => a.at - b.at || a.k - b.k || a.d - b.d);
     };
+    /* Tiles left far along a row give their pixels up; hidden, they cost its layer nothing either. */
+    const letGo = () => tilesOf.forEach((tiles, r) => {
+      if (tiles.length <= KEEP_AHEAD) return;
+      tiles.forEach((cv, c) => {
+        const far = !kept(r, c);
+        const twin = twins.get(cv);
+        for (const el of twin ? [cv, twin] : [cv]) {
+          const tile = el.parentElement!;
+          if (tile.classList.contains('is-far') !== far) tile.classList.toggle('is-far', far);
+          if (far && el.width > 1) { el.width = 1; el.height = 1; }
+        }
+        if (far) delete cv.dataset.on;
+      });
+    });
+    /* Where the remote is, to see that it has moved on while a picture was being decoded. */
+    const where = () => `${st.current.row}:${st.current.cols[st.current.row] ?? 0}`;
     const pump = async () => {
       if (running) return;
       running = true;
-      for (const tiles of plan()) {
-        await Promise.all(tiles.filter((tl) => !ready.has(tl.cv)).map(async ({ cv, w: tw, h: th }) => {
+      let asked = '';
+      while (!dead) {
+        const at = where();
+        const groups = plan();
+        if (asked !== at) { asked = at; wantPics(groups.flatMap((g) => g.tiles.map((tl) => tl.cv.dataset.src!))); }
+        const group = groups[0];
+        if (!group) break;
+        await Promise.all(group.tiles.filter((tl) => ready.get(tl.cv)?.url !== tl.cv.dataset.src).map(async ({ cv, w: tw, h: th }) => {
           const url = cv.dataset.src!;
-          const bmp = await pixels(url, tw, th);
+          const blob = await picBytes(url);
+          /* Moved on while it was on its way: not decoded for a place nobody is at. */
+          if (dead || (where() !== at && !plan()[0]?.tiles.some((tl) => tl.cv === cv))) return;
+          const bmp = blob ? await createImageBitmap(blob, { resizeWidth: tw, resizeHeight: th, resizeQuality: 'high' }).catch(() => null) : await pixels(url, tw, th);
           if (dead) bmp?.close(); else ready.set(cv, { url, bmp });
         }));
-        /* The off-screen tiles' draws (drawImage, main thread) wait out the reveal fade, which only
-           ever shows the first screen — its tiles are already on by the time the page shows itself.
-           Decoding above stays off-thread throughout; this holds only the paint, so the fade is alone.
-           `running` stays true, so the pump is paused here rather than re-armed (which would spin). */
-        while (fadeHoldRef.current && !dead) await new Promise((r) => setTimeout(r, 48));
-        if (!still()) break;
-        tiles.forEach((tl) => draw(tl.cv));
+        if (dead) break;
+        const drawn = group.tiles.filter((tl) => ready.has(tl.cv));
+        if (still()) {
+          /* The off-screen tiles' draws wait out the reveal fade, which only ever shows the first
+             screen — its tiles are already on by the time the page shows itself. */
+          while (fadeHoldRef.current && !dead && still()) await new Promise((r) => setTimeout(r, 48));
+          if (dead) break;
+          drawn.forEach((tl) => draw(tl.cv));
+        } else if (group.d <= NEAR_ROWS && group.k <= 1) {
+          for (let i = 0; i < drawn.length && !dead; i += MOVING_DRAWS) {
+            await frame();
+            if (!dead) drawn.slice(i, i + MOVING_DRAWS).forEach((tl) => draw(tl.cv));
+          }
+        } else await new Promise((r) => setTimeout(r, 48));     // off screen: at the next stop, or once near
       }
       running = false;
-      if (!dead && plan().length) arm();
+      if (!dead) letGo();
     };
-    const arm = () => { cancel(); cancel = whenQuiet(() => { void pump(); }, SETTLE_MS, true); };
-    arm();
+    /* Runs until every tile near has its picture; woken by each press that moves the remote. */
+    wakePics.current = () => {
+      /* Walked back along a long row: its tiles are shown again as they come near, not at the stop. */
+      const r = st.current.row;
+      if ((tilesOf[r]?.length ?? 0) > KEEP_AHEAD) tilesOf[r].forEach((cv, c) => {
+        if (kept(r, c)) [cv, twins.get(cv)].forEach((el) => el?.parentElement?.classList.remove('is-far'));
+      });
+      void pump();
+    };
+    cancel = whenQuiet(function again() { letGo(); void pump(); }, SETTLE_MS, true);
+    void pump();
     return () => {
       dead = true;
+      wakePics.current = () => {};
       cancel();
       ready.forEach((got) => got.bmp?.close());
     };
