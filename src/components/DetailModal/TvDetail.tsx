@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
-import { useT, useGenre } from '../../i18n/i18n';
+import { useQueryClient } from '@tanstack/react-query';
+import { useT, useGenre, useLang } from '../../i18n/i18n';
+import { aheadPics } from '../../lib/aheadPics';
 import { imgW, rasterLogo } from '../../lib/img';
 import { retainedReady } from '../../lib/useImageReady';
 import { epLabel } from '../../lib/utils';
 import { langName, sourceNote, type AddonStream } from '../../lib/addonClient';
 import { pickWatchServices } from '../../lib/watchProviders';
 import { registerBackHandler } from '../../lib/tvKeys';
-import type { Episode, MetaDetail } from '../../lib/types';
-import { useImdbVideos, useSeason, type ImdbTrailer } from '../../lib/queries';
+import type { Episode, MetaDetail, SeasonEpisodes } from '../../lib/types';
+import { seasonQuery, useImdbVideos, useSeason, useWarmDetail, type ImdbTrailer } from '../../lib/queries';
 import { currentEp } from '../../lib/episodeNumbering';
 import { useModal, type ModalTarget } from '../../stores/modal';
 import { useHistory, type Progress } from '../../stores/history';
 import { usePlayer } from '../../stores/player';
 import { useRatings, type Thumb } from '../../stores/ratings';
 import { useGlanceReady, useSettledGlance } from '../glance/useGlance';
-import { WATCHED, deckOpensOn, dur, firstSeasonOf, seasonsOf } from './deckGeometry';
+import { STILL_RENDITION, WATCHED, deckOpensOn, dur, firstSeasonOf, seasonsOf } from './deckGeometry';
 import ThumbIcon from './ThumbIcon';
 import TvTrailerBox from './TvTrailerBox';
 import TvTitlePage, { EpisodeCell, MoreCell, type PageSection } from './TvTitlePage';
@@ -417,6 +419,46 @@ export default function TvDetail(p: TvDetailProps) {
     ...(showTrailer ? [{ key: 'trailers', label: t('tv.trailers_more'), count: videoCount === 1 ? t('tv.video_one') : t('tv.videos_count', { n: videoCount }) }] : []),
     ...(recs.length ? [{ key: 'more', label: t('tv.more_like_this'), count: t('tv.titles_count', { n: recs.length }) }] : []),
   ];
+  /* ---- THE PAGES' PICTURES, BEFORE THE PAGES (lib/aheadPics). While the menu is up: the season Episodes &
+   * More opens on, from the episode it opens at, then More Like This and the trailers. On the page: the
+   * season shown, then the ones a press up or down the list brings — their episodes too, which were not
+   * asked for until the remote had rested on them (0.55s to a full column, measured live). */
+  const qc = useQueryClient();
+  const { lang: uiLang } = useLang();
+  const warmTitle = useWarmDetail();
+  const onSeason = /^s\d+$/.test(browseSec) && view === 'browse' ? Number(browseSec.slice(1)) : undefined;
+  const aheadSeason = onSeason ?? upNext?.season ?? seasons[0]?.season;
+  const aheadFrom = upNext && upNext.season === aheadSeason ? upNext.ep : 0;
+  const others = [...recs.map((r) => r.backdrop || r.poster), ...videos.map((v) => v.thumb)].filter(Boolean).join('\n');
+  useEffect(() => {
+    if (!shown || !meta || view === 'sources') return;
+    let dead = false;
+    const nums = seasonsOf(meta).map((s) => s.season);
+    const at = aheadSeason === undefined ? -1 : nums.indexOf(aheadSeason);
+    const near = at < 0 ? [] : (onSeason === undefined ? [nums[at]] : [nums[at], nums[at + 1], nums[at - 1]]).filter((n) => n !== undefined);
+    const query = (n: number) => seasonQuery(meta.id, n, uiLang, meta.imdb);
+    const stills = (n: number, from: number, count: number) => {
+      const eps = episodesOf(meta, n, qc.getQueryData<SeasonEpisodes>(query(n).queryKey)?.episodes);
+      const i = Math.max(0, eps.findIndex((e) => e.episode === from) - 1);
+      return eps.slice(i, i + count).map((e) => (e.still ? imgW(e.still, STILL_RENDITION) : ''));
+    };
+    const ask = () => {
+      if (dead) return;
+      aheadPics('title', [
+        ...near.slice(0, 1).flatMap((n) => [...stills(n, aheadFrom, 8)]),
+        ...others.split('\n'),
+        ...near.slice(1).flatMap((n) => stills(n, 0, 6)),
+        ...near.slice(0, 1).flatMap((n) => stills(n, aheadFrom, 40)),
+      ]);
+    };
+    ask();
+    if (!meta.addonEpisodes) for (const n of near) {
+      if (!qc.getQueryData(query(n).queryKey)) void qc.prefetchQuery(query(n)).then(ask);
+    }
+    return () => { dead = true; };
+  }, [shown, meta, view, onSeason, aheadSeason, aheadFrom, others, qc, uiLang]);
+  useEffect(() => () => aheadPics('title', []), []);
+
   const openBrowse = (sec: string, from: string) => {
     returnTo.current = from;
     setBrowseSec(sec);
@@ -687,6 +729,7 @@ export default function TvDetail(p: TvDetailProps) {
         <MoreCell
           key={`${r.type}:${r.id}`}
           item={r}
+          onRest={() => warmTitle(r, undefined, () => (document.activeElement as HTMLElement | null)?.getAttribute('aria-label') === r.title)}
           onOpen={() => openTitle({ id: r.id, type: r.type, title: r.title, year: r.year, rating: r.rating, poster: r.poster, seed: 0 })}
         />
       ));

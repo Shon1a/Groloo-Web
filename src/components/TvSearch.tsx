@@ -2,10 +2,12 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query';
 import { useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import { aheadPics } from '../lib/aheadPics';
 import { gridUrl, type GridDesc } from '../lib/grid';
 import { imgW } from '../lib/img';
 import { barItemHere, openRail, setPageEntry } from '../lib/tvBar';
-import { useGenres } from '../lib/queries';
+import { useGenres, useWarmDetail } from '../lib/queries';
+import { retainImage } from '../lib/useImageReady';
 import { useT, useGenre, useLang } from '../i18n/i18n';
 import { useModal, openItem } from '../stores/modal';
 import { useAddonSearch } from './AddonSearchRows';
@@ -44,6 +46,12 @@ const LAST_ROW = KEYS.length - 1;
 const COLS = 3;
 /* The title's picture top-right comes once the remote has rested on a tile this long. */
 const ART_REST = 300;
+/** That picture for a title, and the tiles whose pictures are downloaded ahead with it: the next presses'
+ *  first (right, down, left, up), then the ones after. */
+const bigOf = (m: MediaItem | null | undefined) => imgW(m?.bgArt ?? m?.backdrop ?? '', 'w1280');
+/** Tiles on screen before the remote is in the grid. */
+const FIRST_TILES = COLS * 3;
+const NEXT_TILES = [1, 3, -1, -3, 2, 4, 6];
 /** How long the remote rests on a line before the grid follows it. The reference swaps ~600ms after. */
 const DWELL = 600;
 /** Letters come off the keyboard slowly enough that most of a longer wait lands after the last one. */
@@ -315,7 +323,8 @@ export default function TvSearch() {
   const artRef = useRef<HTMLImageElement>(null);
   const artTimer = useRef(0);
   useEffect(() => () => window.clearTimeout(artTimer.current), []);
-  const showInfo = useCallback((m: MediaItem | null) => {
+  const warm = useWarmDetail();
+  const showInfo = useCallback((m: MediaItem | null, at = -1) => {
     // On the section: its className never changes, so React never writes over this.
     pageRef.current?.classList.toggle('is-info', !!m);
     const art = artRef.current;
@@ -330,13 +339,22 @@ export default function TvSearch() {
     q('.tv-sg-genre').textContent = m.genre && m.genre !== '—' ? genreT(m.genre) : '';
     q('.tv-sg-year').textContent = m.year ? String(m.year).slice(0, 4) : '';
     el.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 200, easing: 'linear' });
-    const src = imgW(m.bgArt ?? m.backdrop ?? '', 'w1280');
+    const src = bigOf(m);
+    const near = (d: number) => bigOf(grid.current?.item(at + d));
+    // On the move, no more than the next press's: the tiles coming up need the link too.
+    aheadPics('search', [src, near(1), near(COLS)]);
     artTimer.current = window.setTimeout(() => {
+      /* Rested on: the title is got ready to open, and the next presses' pictures are decoded. */
+      aheadPics('search', [src, ...NEXT_TILES.map(near)]);
+      const el = document.activeElement;
+      warm(m, undefined, () => document.activeElement === el);
+      for (const url of [near(1), near(COLS)]) if (url) retainImage(url).decode?.().catch(() => { /* shown as it comes */ });
       if (!src) return;
       if (art.getAttribute('src') === src && art.complete) art.classList.add('rdy');
       else art.src = src;
     }, ART_REST);
-  }, [genreT]);
+  }, [genreT, warm]);
+  useEffect(() => () => aheadPics('search', []), []);
 
   const onPageFocus = (e: ReactFocusEvent<HTMLElement>) => {
     const el = e.target as HTMLElement;
@@ -344,7 +362,7 @@ export default function TvSearch() {
     last.current = el;
     const tile = el.classList.contains('tv-sg-tile');
     if (el.matches('.tv-sk-key, .tv-sk-item')) side.current = el;
-    showInfo(tile ? grid.current?.item(Number(el.dataset.gi)) ?? null : null);
+    showInfo(tile ? grid.current?.item(Number(el.dataset.gi)) ?? null : null, tile ? Number(el.dataset.gi) : -1);
     place(el);
   };
   const onPageBlur = (e: ReactFocusEvent<HTMLElement>) => {
@@ -677,8 +695,29 @@ const SearchGrid = memo(function SearchGrid({ desc, front, extra, emptyText, onO
     // Scrolled first: the white box is aimed at where the poster is going.
     scrollTo(to);
     (rowsRef.current?.children[to] as HTMLElement | undefined)?.focus({ preventScroll: true });
-    // Two rows from the end, ask for the next page, so walking down never meets the bottom.
-    if (to >= n - COLS * 2 && q.hasNextPage && !q.isFetchingNextPage) void q.fetchNextPage();
+  };
+  /* THE PICTURES COME DOWN IN ORDER: the rows on screen, then — as those land — two rows more at a time,
+     and always four past the remote. All at once, the ones on screen shared a slow link with rows nobody
+     had reached; left to the browser (`lazy`), a row was asked for only once on screen, since the box
+     that clips the rows hides the next one from it. */
+  const [upto, setUpto] = useState(FIRST_TILES);
+  const landed = useRef(new Set<string>());
+  const onLanded = useCallback((id: string) => {
+    landed.current.add(id);
+    setUpto((u) => (shownItems.current.slice(0, u).every((m) => landed.current.has(idOf(m))) ? Math.min(u + COLS * 2, Math.max(u, shownItems.current.length)) : u));
+  }, []);
+  useEffect(() => { setUpto(FIRST_TILES); }, [desc]);
+  // The first screen is in: the first row's big pictures, for when the remote comes into the grid.
+  const firstIn = upto > FIRST_TILES;
+  useEffect(() => {
+    if (firstIn && !rowsRef.current?.contains(document.activeElement)) aheadPics('search', shownItems.current.slice(0, COLS).map(bigOf));
+  }, [firstIn, desc]);
+  /* The next page is asked for a page ahead of the remote — on a first page of twenty, as it comes into
+     the grid — so walking down never meets the bottom, nor tiles whose pictures have only just been asked for. */
+  const onTile = (e: ReactFocusEvent<HTMLDivElement>) => {
+    const i = Number((e.target as HTMLElement).dataset.gi);
+    setUpto((u) => Math.max(u, i - (i % COLS) + COLS * 5));
+    if (i >= items.length - COLS * 7 && q.hasNextPage && !q.isFetchingNextPage) void q.fetchNextPage();
   };
 
   if (loading || waiting) {
@@ -689,8 +728,8 @@ const SearchGrid = memo(function SearchGrid({ desc, front, extra, emptyText, onO
   }
   return (
     <div className={`tv-sg-view${stale ? ' is-stale' : ''}`}>
-      <div className="tv-sg-rows" ref={rowsRef} role="list" onKeyDown={onKey}>
-        {items.map((m, i) => <GridTile key={idOf(m)} item={m} index={i} onOpen={onOpen} />)}
+      <div className="tv-sg-rows" ref={rowsRef} role="list" onKeyDown={onKey} onFocus={onTile}>
+        {items.map((m, i) => <GridTile key={idOf(m)} item={m} index={i} load={i < upto} onLanded={onLanded} onOpen={onOpen} />)}
       </div>
     </div>
   );
@@ -698,8 +737,10 @@ const SearchGrid = memo(function SearchGrid({ desc, front, extra, emptyText, onO
 
 /* One tile, drawn as the Prime page's rows draw theirs: the backdrop with the title lettered in
    (`tileArt`), else the title's backdrop. No name is laid over it (lettered art, never stamped). */
-const GridTile = memo(function GridTile({ item: it, index, onOpen }: { item: MediaItem; index: number; onOpen: (m: MediaItem) => void }) {
+const GridTile = memo(function GridTile({ item: it, index, load, onLanded, onOpen }: { item: MediaItem; index: number; load: boolean; onLanded: (id: string) => void; onOpen: (m: MediaItem) => void }) {
   const src = imgW(it.tileArt ?? it.backdrop ?? '', 'w500');
+  const asked = useRef(false);
+  if (load) asked.current = true;                 // once asked for, it stays
   return (
     <button
       type="button"
@@ -709,14 +750,14 @@ const GridTile = memo(function GridTile({ item: it, index, onOpen }: { item: Med
       aria-label={it.title}
       onClick={() => onOpen(it)}
     >
-      {src && (
+      {src && asked.current && (
         <img
           className="tv-sg-pic"
           src={src}
-          loading="lazy"
           decoding="async"
           alt=""
-          onLoad={(e) => e.currentTarget.classList.add('rdy')}
+          onLoad={(e) => { e.currentTarget.classList.add('rdy'); onLanded(idOf(it)); }}
+          onError={() => onLanded(idOf(it))}
         />
       )}
     </button>

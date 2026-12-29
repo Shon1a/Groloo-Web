@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { useT } from '../../i18n/i18n';
+import { aheadReady } from '../../lib/aheadPics';
 import { imgW } from '../../lib/img';
 import type { Episode, MediaItem } from '../../lib/types';
 import { STILL_RENDITION, WATCHED, runtimeText, stillReady } from './deckGeometry';
@@ -293,7 +294,7 @@ export function EpisodeCell({ ep, pct, busy, onPick }: { ep: Episode; pct: numbe
   const ref = useRef<HTMLButtonElement>(null);
   const near = useNear(ref);
   const stillUrl = ep.still ? imgW(ep.still, STILL_RENDITION) : '';
-  const [shown, setShown] = useState(() => !!stillUrl && stillReady(stillUrl));
+  const [shown, setShown] = useState(() => !!stillUrl && (stillReady(stillUrl) || aheadReady(stillUrl)));
   const [broken, setBroken] = useState(false);
   const name = ep.name || t('modal.episode_n', { n: ep.episode });
   const length = runtimeText(ep.runtime);
@@ -326,16 +327,22 @@ export function EpisodeCell({ ep, pct, busy, onPick }: { ep: Episode; pct: numbe
 }
 
 /* ---- ONE TITLE LIKE THIS ONE: a 16:9 picture with its name on it, like a row card. */
-export function MoreCell({ item, onOpen }: { item: MediaItem; onOpen: () => void }) {
+/** How long the remote rests on a card before its title is got ready to open. */
+const CARD_REST_MS = 250;
+export function MoreCell({ item, onOpen, onRest }: { item: MediaItem; onOpen: () => void; onRest?: () => void }) {
   const ref = useRef<HTMLButtonElement>(null);
   const near = useNear(ref);
-  const [shown, setShown] = useState(false);
   const pic = item.backdrop || item.poster;
+  const [shown, setShown] = useState(() => aheadReady(pic));
+  const rest = useRef(0);
+  useEffect(() => () => window.clearTimeout(rest.current), []);
   const sub = [item.year, item.rating ? `★ ${item.rating}` : ''].filter(Boolean).join('  ·  ');
   return (
-    <button ref={ref} className="tv-tp-card" type="button" data-cell="" data-ring="card" aria-label={item.title} onClick={onOpen}>
+    <button ref={ref} className="tv-tp-card" type="button" data-cell="" data-ring="card" aria-label={item.title} onClick={onOpen}
+      onFocus={() => { window.clearTimeout(rest.current); if (onRest) rest.current = window.setTimeout(onRest, CARD_REST_MS); }}
+      onBlur={() => window.clearTimeout(rest.current)}>
       <span className="tv-tp-card-pic" aria-hidden="true">
-        {pic && near && (
+        {pic && (near || shown) && (
           <img
             className={shown ? 'rdy' : undefined}
             src={pic}
