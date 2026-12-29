@@ -375,7 +375,9 @@ body.pv-page .tv-det-art img { object-position: center top; }
   object-fit: cover;
   border: 0;
   background: #000;
-  opacity: 0;
+  /* 1%, not 0: unseen all the same, but a television may not run a video it takes to be hidden, and
+     this one must already be moving when its cue comes (useVideoTrailer `rollInHold`). */
+  opacity: .01;
   transition: opacity .9s cubic-bezier(.4, 0, .2, 1);
   pointer-events: none;
 }

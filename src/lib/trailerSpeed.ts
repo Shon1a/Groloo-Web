@@ -7,7 +7,8 @@
  * So the size follows what the last trailers did: from 480p, up when one was ready early enough that the
  * next size would be on time too, down when one was late. Kept between visits. Measured rather than read
  * from navigator.connection, which knows nothing of a slow decoder and is missing on some sets. */
-const KEY = 'groloo.trailerpx';
+/* (2: the first one's readings were wrong on LG sets, which it left at the smallest.) */
+const KEY = 'groloo.trailerpx2';
 /** Rendition widths: SD, 480p, 720p. */
 const STEPS = [640, 854, 1280];
 /** Ready within this of its mount: the next size up, up to twice the bytes, would still be on time. */

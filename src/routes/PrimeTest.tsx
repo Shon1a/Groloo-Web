@@ -4,6 +4,7 @@ import { useMetaOf, useWarmDetail, useImdbTrailer, usePrefetchImdbTrailer } from
 import { usePageRows } from '../lib/pageRows';
 import { previewDwellMs } from '../lib/tvPreviewPolicy';
 import { useBootDone } from '../lib/bootGate';
+import { trailerLog } from '../lib/trailerLog';
 import { noteTrailerLoad, trailerCeilingPx } from '../lib/trailerSpeed';
 import { INTRO_SKIP, useVideoTrailer } from '../components/DetailModal/useVideoTrailer';
 import { useSettings } from '../stores/settings';
@@ -644,7 +645,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   const [rests, setRests] = useState(0);
   const waiting = useRef(false);
   const [trailerWait, setTrailerWait] = useState(0);
-  const armTrailer = () => { autoAt.current = performance.now() + TRAILER_AUTO_MS; };
+  const armTrailer = () => { autoAt.current = performance.now() + TRAILER_AUTO_MS; trailerLog('landed', true); };
   /* The trailer mounts INSIDE whichever surface it plays on — the featured card, or the standard-row
      backdrop — so that surface's own gradient and wordmark paint over it, exactly as over the still.
      Each slot sits in its surface's DOM, between the picture and the fade; `slotRef` points at the
@@ -682,6 +683,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
     waiting.current = auto;
     autoAt.current = 0;
     setTrailerWait(wait);
+    trailerLog(`video made, up to ${trailerCeilingPx()}px`);
     setSound(true);
     setPlaying(true);
   };
@@ -701,6 +703,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
       fadeSoundMs: TRAILER_FADE_MS,
       restartKey: dwelt?.id != null ? String(dwelt.id) : undefined,
       holdMs: trailerWait,
+      rollInHold: true,
       onFail: stopTrailer,
       /* Played through, it is over for the page too — or the next Back would be spent on stopping it. */
       onShown: (on) => { if (on) waiting.current = false; else stopTrailer(); },
@@ -715,6 +718,7 @@ export default function PrimeTest({ kind = 'prime' }: { kind?: PvKind } = {}) {
   useEffect(() => {
     const due = autoAt.current;
     if (!booted || !trailersOn || !trailerUrl || !due || playingRef.current) return;
+    trailerLog('address known');
     const mountAt = due - TRAILER_AUTO_MS + Math.min(previewDwellMs(), TRAILER_AUTO_MS);
     const id = window.setTimeout(() => {
       /* Moved on, pressed, or left the page meanwhile: `autoAt` is no longer this rest's. */

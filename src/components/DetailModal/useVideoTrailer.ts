@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { trailerLog } from '../../lib/trailerLog';
 import { useT } from '../../i18n/i18n';
 import { claimPreviewSlot, releasePreviewSlot } from '../../lib/tvPreviewPolicy';
 import { acquirePreview, releasePreview, sharedPreviewEnabled } from '../../lib/tvPreviewElement';
@@ -43,6 +44,8 @@ const REVEAL_AT = 0.08;
 /** Longest we wait on playback time before showing the video anyway — `currentTime` is not a
  *  contract, and a video that plays but never reports one must not stay invisible forever. */
 const REVEAL_FALLBACK = 6000;
+/** The same for one that has been running through its hold (`rollInHold`): it has had its time. */
+const ROLL_FALLBACK = 400;
 
 /* ---- WHERE A PREVIEW SHOULD START, WHICH IS NOT AT THE BEGINNING --------------------------
  *
@@ -259,6 +262,10 @@ export interface VideoTrailerOptions {
    *  (TrailerSoon). The file loads meanwhile but does not play, and `trailer-soon` sits on the hero
    *  from the mount until the reveal. */
   holdMs?: number;
+  /** Let it run, silent and unseen, through the hold rather than wait paused: a television's player
+   *  takes 0.5-1.5s from play() to a moving picture (measured on an LG, 2026-12-29), and this way that
+   *  is spent before the cue. The viewer joins it a moment further in. */
+  rollInHold?: boolean;
   /** Told `true` at the reveal and `false` when a revealed trailer goes — the TV's red-button guide
    *  (lib/tvSoundHint.ts) hangs off it. */
   onShown?: (shown: boolean) => void;
@@ -307,6 +314,7 @@ export function useVideoTrailer(
   const revealAt = opts?.revealAt ?? REVEAL_AT;
   const startAt = opts?.startAt ?? 0;
   const holdMs = opts?.holdMs ?? 0;
+  const roll = !!opts?.rollInHold;
   const [muted, setMuted] = useState(true);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const muteFnRef = useRef<((m: boolean) => void) | null>(null);
@@ -437,7 +445,7 @@ export function useVideoTrailer(
       }
       /* THE COUNTDOWN (`holdMs`): the file loads from here but plays only once the hold is up — an
        * autoplaying element would start under the count. Set on the shared element too, every time. */
-      v.autoplay = !holdMs;
+      v.autoplay = !holdMs || roll;
       const playAt = performance.now() + holdMs;
       if (holdMs) hero?.classList.add('trailer-soon');
       /* 'metadata' ONLY FOR A SEEK DEEP ENOUGH TO WASTE IT. `auto` starts pulling the file from
@@ -512,6 +520,7 @@ export function useVideoTrailer(
         if (revealTimer) { window.clearTimeout(revealTimer); revealTimer = 0; }
         if (videoRef.current !== v) return;
         v.classList.add('on');
+        trailerLog(`SHOWN at ${v.currentTime.toFixed(1)}s of it`);
         hero?.classList.remove('trailer-soon');
         hero?.classList.add('has-trailer');
         /* SOUND ARRIVES WITH THE PICTURE, and this line is the whole of that. It used to be
@@ -591,7 +600,7 @@ export function useVideoTrailer(
       function onTime() {
         if (v.seeking) return;
         if (origin === null) { origin = v.currentTime; return; }
-        if (v.currentTime - origin >= revealAt) show();
+        if (v.currentTime - origin >= revealAt && (!roll || performance.now() >= playAt)) show();
       }
 
       /* WATCHED PER FRAME, NOT PER `timeupdate`.
@@ -627,10 +636,18 @@ export function useVideoTrailer(
       tick();
 
       /* `canplay` can come for the top of the file before the seek has been asked for. */
-      const onCanPlay = () => { if (!v.seeking && v.readyState >= 3 && begun) loaded(true); };
+      const onCanPlay = () => {
+        if (v.seeking || v.readyState < 3 || !begun) return;
+        if (loadFrom) trailerLog(`ready ${v.videoWidth}px`);
+        loaded(true);
+      };
       let begun = false;
       loadFrom = performance.now();
       v.addEventListener('canplay', onCanPlay);
+      /* An LG set says `canplay` before the seek is done and not again after it: without these a file
+       * that was early was put down as one that never came, and the next one asked for smaller. */
+      v.addEventListener('seeked', onCanPlay);
+      v.addEventListener('playing', onCanPlay);
       v.addEventListener('timeupdate', onTime);
       v.addEventListener('seeking', onSeeking);
       v.addEventListener('ended', teardown);
@@ -638,6 +655,8 @@ export function useVideoTrailer(
       v.addEventListener('pause', onPause);
       detachListeners = () => {
         v.removeEventListener('canplay', onCanPlay);
+        v.removeEventListener('seeked', onCanPlay);
+        v.removeEventListener('playing', onCanPlay);
         v.removeEventListener('timeupdate', onTime);
         v.removeEventListener('seeking', onSeeking);
         v.removeEventListener('ended', teardown);
@@ -658,6 +677,7 @@ export function useVideoTrailer(
           try { v.currentTime = startAt; } catch { /* a browser that refuses just plays from 0 */ }
         }
         begun = true;
+        trailerLog('file opened');
         onCanPlay();
         // Muted autoplay is permitted everywhere, but a set can still refuse (power saving, an
         // ancient policy); treat a rejection as this engine failing rather than a dead billboard.
@@ -670,7 +690,7 @@ export function useVideoTrailer(
           if (p && typeof p.catch === 'function') p.catch(() => fail());
         };
         // Seeked already, so the countdown is spent buffering the second the preview opens on.
-        const wait = playAt - performance.now();
+        const wait = roll ? 0 : playAt - performance.now();
         if (wait > 0) holdTimer = window.setTimeout(play, wait);
         else play();
       };
@@ -680,10 +700,10 @@ export function useVideoTrailer(
       /* The fallback is for a video that plays without reporting it, not for one still loading: that
        * was a frozen frame over the artwork (a slow connection, 9s after the rest). It waits on. */
       const fallback = () => {
-        if (v.readyState >= 3 && !v.seeking && !v.paused) show();
-        else revealTimer = window.setTimeout(fallback, 500);
+        if (v.readyState >= 3 && !v.seeking && !v.paused) { trailerLog('clock not moving: shown anyway'); show(); }
+        else revealTimer = window.setTimeout(fallback, roll ? 200 : 500);
       };
-      revealTimer = window.setTimeout(fallback, holdMs + REVEAL_FALLBACK);
+      revealTimer = window.setTimeout(fallback, holdMs + (roll ? ROLL_FALLBACK : REVEAL_FALLBACK));
     }, mountDelay);
 
     return () => {
